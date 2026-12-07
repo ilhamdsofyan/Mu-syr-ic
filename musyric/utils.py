@@ -36,3 +36,25 @@ def ensure_dir(path: Path) -> Path:
     """Ensures a directory exists, creates it if not."""
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+def normalize_artist_name(artist: str) -> str:
+    """Normalizes artist name for cross-album matching."""
+    t = artist.lower()
+    t = re.sub(r'[^\w\s]', ' ', t)
+    return ' '.join(t.split())
+
+def normalize_track_title(title: str) -> str:
+    """Normalizes track title for cross-album duplicate detection."""
+    t = title.lower()
+    for pattern in (
+        r'\((?:feat|ft)\.?\s+[^)]*\)',
+        r'\[(?:feat|ft)\.?\s+[^\]]*\]',
+        r'\([^)]*remaster[^)]*\)',
+        r'\[[^\]]*remaster[^\]]*\]',
+        r'\s+-\s+.*remaster.*$',
+    ):
+        t = re.sub(pattern, '', t, flags=re.IGNORECASE)
+    t = re.sub(r'\.', '', t)
+    t = t.replace('ch', 'h').replace('dj', 'j').replace('tj', 'c').replace('oe', 'u')
+    t = re.sub(r'[^\w\s]', ' ', t)
+    return ' '.join(t.split())

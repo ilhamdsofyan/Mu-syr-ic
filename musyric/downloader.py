@@ -72,6 +72,7 @@ def download_album(artist: str, album_name: Optional[str] = None):
                     console.print("[bold yellow]Cancelled by user.[/]")
                     return
                 
+            db.sync_from_disk()
             choices = []
             for alb in albums:
                 year_str = f", {alb.year}" if alb.year else ""
@@ -151,9 +152,17 @@ def download_album(artist: str, album_name: Optional[str] = None):
         # Step 3: Track Selection & Confirmation Loop
         exit_to_outer = False
         while True:
+            db.sync_from_disk()
             downloaded_tracks = db.get_downloaded_track_numbers(album_info.collection_id)
+            existing_elsewhere = db.find_tracks_in_other_albums(
+                artist=album_info.artist,
+                tracks=tracks,
+                exclude_collection_id=album_info.collection_id,
+                exclude_album=album_info.album,
+            )
             choices = []
             total_album_ms = 0
+            cross_album_count = 0
             for t in tracks:
                 total_album_ms += t.duration_ms
                 est_size = utils.calculate_estimated_size(t.duration_ms)
@@ -167,13 +176,29 @@ def download_album(artist: str, album_name: Optional[str] = None):
                 )
                 file_path = album_dir / filename
                 is_downloaded = (t.track_number in downloaded_tracks) or file_path.exists()
+                other_albums = existing_elsewhere.get(t.track_number, [])
                 
-                badge = " [✓ Downloaded]" if is_downloaded else ""
+                if is_downloaded:
+                    badge = " [✓ Downloaded]"
+                    should_check = False
+                elif other_albums:
+                    cross_album_count += 1
+                    albums_str = ", ".join(other_albums[:2])
+                    if len(other_albums) > 2:
+                        albums_str += f" (+{len(other_albums) - 2})"
+                    badge = f" [⚡ Already in: {albums_str}]"
+                    should_check = False
+                else:
+                    badge = ""
+                    should_check = True
+                
                 label = f"{t.track_number:02d}. {t.title} ({duration_fmt}, {est_size}){badge}"
-                choices.append(questionary.Choice(title=label, value=t, checked=not is_downloaded))
+                choices.append(questionary.Choice(title=label, value=t, checked=should_check))
             
             total_album_size = utils.calculate_estimated_size(total_album_ms)
             console.print(f"Total Album Estimated Size: [bold yellow]{total_album_size}[/]")
+            if cross_album_count > 0:
+                console.print(f"[yellow]ℹ️  {cross_album_count} track(s) already exist in other album(s) and were auto-unchecked.[/]")
             console.print()
             
             selected_tracks = questionary.checkbox(
