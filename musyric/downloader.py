@@ -18,6 +18,8 @@ def download_album(artist: str, album_name: Optional[str] = None):
     """Orchestrates the entire album download process with interactive navigation and back options."""
     current_artist = artist
     current_album_name = album_name
+    cached_artist = None
+    cached_albums = None
 
     while True:
         # Step 1: Resolve Album
@@ -50,8 +52,14 @@ def download_album(artist: str, album_name: Optional[str] = None):
                     console.print("[bold yellow]Cancelled by user.[/]")
                     return
         else:
-            console.print(f"[bold blue]🔍 Searching albums by artist:[/] {current_artist}")
-            albums = get_artist_albums(current_artist)
+            if cached_artist == current_artist and cached_albums is not None:
+                albums = cached_albums
+            else:
+                console.print(f"[bold blue]🔍 Searching albums by artist:[/] {current_artist}")
+                albums = get_artist_albums(current_artist)
+                if albums:
+                    cached_artist = current_artist
+                    cached_albums = albums
             if not albums:
                 console.print(f"[bold red]❌ No albums found for artist '{current_artist}' on iTunes.[/]")
                 action = questionary.select(
@@ -88,7 +96,7 @@ def download_album(artist: str, album_name: Optional[str] = None):
                 
             choices.append(questionary.Separator())
             choices.append(questionary.Choice(title="👤 Search another artist", value="__CHANGE_ARTIST__"))
-            choices.append(questionary.Choice(title="❌ Cancel", value="__CANCEL__"))
+            choices.append(questionary.Choice(title="🏠 Back to Home / Exit", value="__CANCEL__"))
             
             console.print()
             selected = questionary.select(
@@ -96,8 +104,10 @@ def download_album(artist: str, album_name: Optional[str] = None):
                 choices=choices
             ).ask()
             
-            if not selected or selected == "__CANCEL__":
+            if not selected:
                 console.print("[bold yellow]Download cancelled.[/]")
+                return
+            elif selected == "__CANCEL__":
                 return
             elif selected == "__CHANGE_ARTIST__":
                 new_art = questionary.text("Enter artist name:").ask()
@@ -391,8 +401,10 @@ def download_album(artist: str, album_name: Optional[str] = None):
                         time.sleep(1)
 
                 console.print(f"\n[bold green]✅ Download complete! Downloaded {success_count}/{len(selected_tracks)} tracks.[/]")
-                console.print(f"Check your files at: [bold cyan]{album_dir}[/]")
-                return
+                console.print(f"Check your files at: [bold cyan]{album_dir}[/]\n")
+                current_album_name = None
+                exit_to_outer = True
+                break
 
         if exit_to_outer:
             continue
