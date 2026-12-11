@@ -1,9 +1,13 @@
-import yt_dlp
-from thefuzz import fuzz
+import re
+import shutil
+import time
 from pathlib import Path
 from typing import Optional, List, Dict, Any
-import time
-import re
+
+import yt_dlp
+from thefuzz import fuzz
+
+from . import config
 
 BAD_KEYWORDS = [
     'cover', 'karaoke', 'live', 'tribute', 'remix', 'parodi', 'parody',
@@ -85,23 +89,45 @@ def score_candidate(entry: Dict[str, Any], artist: str, track: str, expected_dur
 
     return score
 
-def search_track(artist: str, track: str, expected_duration_s: Optional[int] = None) -> Optional[str]:
-    """Search for the best audio track on YouTube, prioritizing official releases and duration proximity."""
-    ydl_opts = {
-        'format': 'bestaudio/best',
-        'noplaylist': True,
-        'extract_flat': 'in_playlist',
+def _get_js_runtimes() -> Dict[str, Dict[str, Optional[str]]]:
+    """Detects available JS runtimes (deno/node) for yt-dlp YouTube extraction."""
+    runtimes: Dict[str, Dict[str, Optional[str]]] = {}
+    for runtime in ("deno", "node"):
+        path = shutil.which(runtime)
+        if path:
+            runtimes[runtime] = {"path": path}
+    return runtimes or {"deno": {"path": None}}
+
+def _build_base_ydl_opts() -> Dict[str, Any]:
+    """Builds shared yt-dlp options using detected JS runtimes and optional user cookies."""
+    opts: Dict[str, Any] = {
         'quiet': True,
         'no_warnings': True,
-        'default_search': 'ytsearch10',
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        },
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
+        'js_runtimes': _get_js_runtimes(),
         'socket_timeout': 30,
         'retries': 3,
         'fragment_retries': 3,
         'nocheckcertificate': True,
+    }
+
+    cookies_file = config.get_cookies_path()
+    if cookies_file:
+        opts['cookiefile'] = str(cookies_file)
+    else:
+        browser = config.get_cookies_browser()
+        if browser:
+            opts['cookiesfrombrowser'] = (browser, None, None, None)
+
+    return opts
+
+def search_track(artist: str, track: str, expected_duration_s: Optional[int] = None) -> Optional[str]:
+    """Search for the best audio track on YouTube, prioritizing official releases and duration proximity."""
+    ydl_opts = {
+        **_build_base_ydl_opts(),
+        'format': 'bestaudio/best',
+        'noplaylist': True,
+        'extract_flat': 'in_playlist',
+        'default_search': 'ytsearch10',
     }
 
     queries = [
@@ -147,6 +173,7 @@ def search_track(artist: str, track: str, expected_duration_s: Optional[int] = N
 
 def download_audio(url: str, output_path: Path) -> bool:
     ydl_opts = {
+        **_build_base_ydl_opts(),
         'format': 'bestaudio[ext=m4a]/bestaudio/best',
         'outtmpl': str(output_path.with_suffix('')),
         'postprocessors': [{
@@ -154,18 +181,8 @@ def download_audio(url: str, output_path: Path) -> bool:
             'preferredcodec': 'm4a',
             'preferredquality': '256',
         }],
-        'quiet': True,
-        'no_warnings': True,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        },
-        'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
-        'socket_timeout': 30,
-        'retries': 3,
-        'fragment_retries': 3,
-        'nocheckcertificate': True,
     }
-    
+
     max_attempts = 3
     for attempt in range(max_attempts):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -174,7 +191,15 @@ def download_audio(url: str, output_path: Path) -> bool:
                 return True
             except Exception as e:
                 print(f"Download attempt {attempt + 1} failed: {e}")
+                err_lower = str(e).lower()
+                if "sign in to confirm" in err_lower or "not a bot" in err_lower:
+                    print(
+                        "YouTube requires authentication cookies. "
+                        f"Place a Netscape cookies.txt at {config.DEFAULT_DATA_DIR / 'cookies.txt'} "
+                        "or set MUSYRIC_COOKIES / MUSYRIC_COOKIES_BROWSER."
+                    )
+                    return False
                 if attempt < max_attempts - 1:
                     time.sleep(2 ** (attempt + 1))  # 2s, 4s, 8s backoff
-    
+
     return False
