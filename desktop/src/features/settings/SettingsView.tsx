@@ -1,0 +1,93 @@
+import { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { Button } from "../../components/ui/Button";
+import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { useToast } from "../../components/ui/Toast";
+import { useI18n, type Lang, type MessageKey } from "../../lib/i18n";
+import { errorText } from "../../lib/load";
+import { request } from "../../lib/sidecar";
+import { isSettings, type Settings } from "../../lib/types";
+
+const QUALITY_HINT: Record<string, MessageKey> = { "128": "set.q128", "192": "set.q192", "256": "set.q256" };
+const LANGUAGES: readonly { value: Lang; label: string }[] = [
+  { value: "id", label: "Bahasa Indonesia" },
+  { value: "en", label: "English" },
+];
+
+type Props = { settings: Settings | null; downloadsActive: boolean; onReplayTour: () => void };
+
+export function SettingsView({ settings, downloadsActive, onReplayTour }: Props) {
+  const { t, engine, lang, setLang } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const notify = useToast();
+
+  async function save(change: { music_dir?: string; quality?: string }, okText: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await request("set_settings", change, isSettings);
+      notify({ message: okText, tone: "success", key: "settings" });
+    } catch (err) {
+      setError(engine(errorText(err)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function chooseFolder() {
+    const picked = await open({ directory: true, multiple: false, defaultPath: settings?.music_dir, title: t("set.pickTitle") });
+    if (typeof picked === "string") await save({ music_dir: picked }, t("set.folderSaved"));
+  }
+
+  return (
+    <main className="library page-full settings">
+      <h2>{t("set.title")}</h2>
+      <div className="settings-stack">
+        <section className="settings__group" aria-labelledby="set-lang">
+          <h3 id="set-lang" className="visually-hidden">{t("set.language")}</h3>
+          <SegmentedControl label={t("set.language")} value={lang} options={LANGUAGES} onChange={setLang} />
+          <p className="muted">{t("set.languageHelp")}</p>
+        </section>
+
+        {!settings ? (
+          <p className="muted">{t("set.loading")}</p>
+        ) : (
+          <>
+            <section className="settings__group" aria-labelledby="set-folder">
+              <h3 id="set-folder">{t("set.folder")}</h3>
+              <p className="muted">{t("set.folderHelp")}</p>
+              <p className="settings__path">{settings.music_dir}</p>
+              <div className="settings__row">
+                <Button onClick={() => void chooseFolder()} busy={busy} disabled={downloadsActive}>{t("set.change")}</Button>
+                <Button variant="ghost" onClick={() => void revealItemInDir(settings.music_dir)
+                  .catch(() => notify({ message: t("toast.folderFailed"), tone: "error", key: "folder" }))}>{t("set.show")}</Button>
+              </div>
+              {downloadsActive && <p className="muted">{t("set.folderBusy")}</p>}
+            </section>
+
+            <section className="settings__group" aria-labelledby="set-quality">
+              <h3 id="set-quality" className="visually-hidden">{t("set.quality")}</h3>
+              <SegmentedControl label={t("set.quality")} value={settings.quality} disabled={busy}
+                options={settings.qualities.map((q) => {
+                  const hint = QUALITY_HINT[q];
+                  return { value: q, label: `${q} kbps`, hint: hint ? t(hint) : undefined };
+                })}
+                onChange={(q) => void save({ quality: q }, t("set.qualitySaved", { q }))} />
+              <p className="muted">{t("set.qualityHelp")}</p>
+            </section>
+          </>
+        )}
+
+        <section className="settings__group" aria-labelledby="set-help">
+          <h3 id="set-help">{t("set.help")}</h3>
+          <div className="settings__row">
+            <Button onClick={onReplayTour}>{t("set.replay")}</Button>
+          </div>
+        </section>
+      </div>
+      {error && <p className="error settings-stack__error" role="alert">{error}</p>}
+    </main>
+  );
+}
