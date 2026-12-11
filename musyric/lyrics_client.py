@@ -1,17 +1,32 @@
 import requests
-from typing import Optional, Tuple, List, Dict, Any
+from typing import Optional
 from dataclasses import dataclass
 import os
 import re
 
 USER_AGENT = "Musyric/0.1.0 (https://github.com/ilhamdsofyan/Mu-syr-ic)"
-DEFAULT_APP_ID = "hLXGc55SAtWqDgr2Kt5qCroLi79mTQSYihdGcx9mfIQ"
-DEFAULT_API_KEY = "lrclib_sk_FTuCcPRZt9EzZGTOFlpm5ad6zG8xxKhWOqGWzjdoh5s"
 
 @dataclass
 class LyricsData:
     plain_lyrics: Optional[str] = None
     synced_lyrics: Optional[str] = None
+
+# Synced lyrics are timed to one recording. LRCLIB's own /get matching allows about 2 s; a result
+# further off is a different edit (radio, live, extended) whose timestamps will drift.
+SYNC_TOLERANCE_S = 3
+
+
+def _from_result(data: dict, duration_s: Optional[int]) -> Optional[LyricsData]:
+    """LyricsData from one LRCLIB record, keeping synced lyrics only when its length fits the audio."""
+    plain = data.get("plainLyrics")
+    synced = data.get("syncedLyrics")
+    length = data.get("duration")
+    if synced and duration_s and isinstance(length, (int, float)) and abs(length - duration_s) > SYNC_TOLERANCE_S:
+        synced = None
+    if not plain and not synced:
+        return None
+    return LyricsData(plain_lyrics=plain, synced_lyrics=synced)
+
 
 def clean_track_title(title: str) -> str:
     """Strip common noise from track titles that may prevent lyrics lookup."""
@@ -26,18 +41,16 @@ def clean_track_title(title: str) -> str:
 
 def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = None, duration_s: Optional[int] = None) -> LyricsData:
     """
-    Fetches plain and synced lyrics from LRCLIB using multi-tiered fallback
-    with authenticated headers for high-reliability and zero rate-limiting.
+    Fetches plain and synced lyrics from LRCLIB using multi-tiered fallback.
+    App credentials are optional and read only from the environment, never from source code.
     """
     base_url = "https://lrclib.net/api"
-    app_id = os.getenv("LRCLIB_APP_ID", DEFAULT_APP_ID)
-    api_key = os.getenv("LRCLIB_API_KEY", DEFAULT_API_KEY)
-
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Lrclib-App-Id": app_id,
-        "Lrclib-Api-Key": api_key,
-    }
+    headers = {"User-Agent": USER_AGENT}
+    app_id = os.getenv("LRCLIB_APP_ID")
+    api_key = os.getenv("LRCLIB_API_KEY")
+    if app_id and api_key:
+        headers["Lrclib-App-Id"] = app_id
+        headers["Lrclib-Api-Key"] = api_key
 
     cleaned_title = clean_track_title(track_name)
     titles_to_try = [track_name]
@@ -55,9 +68,9 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
         try:
             resp = requests.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
             if resp.status_code == 200:
-                data = resp.json()
-                if data.get("plainLyrics") or data.get("syncedLyrics"):
-                    return LyricsData(plain_lyrics=data.get("plainLyrics"), synced_lyrics=data.get("syncedLyrics"))
+                found = _from_result(resp.json(), duration_s)
+                if found:
+                    return found
         except Exception:
             pass
 
@@ -69,9 +82,9 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
         try:
             resp = requests.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
             if resp.status_code == 200:
-                data = resp.json()
-                if data.get("plainLyrics") or data.get("syncedLyrics"):
-                    return LyricsData(plain_lyrics=data.get("plainLyrics"), synced_lyrics=data.get("syncedLyrics"))
+                found = _from_result(resp.json(), duration_s)
+                if found:
+                    return found
         except Exception:
             pass
 
@@ -81,9 +94,9 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
         try:
             resp = requests.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
             if resp.status_code == 200:
-                data = resp.json()
-                if data.get("plainLyrics") or data.get("syncedLyrics"):
-                    return LyricsData(plain_lyrics=data.get("plainLyrics"), synced_lyrics=data.get("syncedLyrics"))
+                found = _from_result(resp.json(), duration_s)
+                if found:
+                    return found
         except Exception:
             pass
 
@@ -102,18 +115,20 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
                 results = resp.json()
                 if results and isinstance(results, list):
                     # Sort candidates: prefer syncedLyrics, then duration proximity
+                    # Prefer synced lyrics whose length fits the audio, then the closest length.
                     def sort_key(item):
-                        has_synced = 1 if item.get("syncedLyrics") else 0
+                        usable = _from_result(item, duration_s)
+                        has_synced = 1 if usable and usable.synced_lyrics else 0
                         has_plain = 1 if item.get("plainLyrics") else 0
-                        dur_diff = abs(item.get("duration", 0) - (duration_s or 0)) if duration_s else 0
+                        length = item.get("duration")
+                        dur_diff = abs(length - duration_s) if duration_s and isinstance(length, (int, float)) else 0
                         return (has_synced, has_plain, -dur_diff)
 
                     results.sort(key=sort_key, reverse=True)
                     for res in results:
-                        plain = res.get("plainLyrics")
-                        synced = res.get("syncedLyrics")
-                        if plain or synced:
-                            return LyricsData(plain_lyrics=plain, synced_lyrics=synced)
+                        found = _from_result(res, duration_s)
+                        if found:
+                            return found
         except Exception:
             pass
 

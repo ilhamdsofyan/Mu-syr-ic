@@ -1,16 +1,12 @@
-import time
 from typing import Optional
-from pathlib import Path
 import questionary
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.table import Table
 
-from . import config, utils, db
-from .itunes_client import search_album, get_artist_albums, get_tracks, download_cover_art, AlbumInfo
-from .youtube_client import search_track, download_audio
-from .metadata import embed_metadata
-from .lyrics_client import fetch_lyrics
+from . import utils, db, service
+from .itunes_client import search_album, get_artist_albums, get_tracks
 
 console = Console()
 
@@ -123,10 +119,7 @@ def download_album(artist: str, album_name: Optional[str] = None):
         # Step 2: Tracklist & Setup Directories
         console.print(f"[bold green]📀 Selected album:[/] {album_info.album} by {album_info.artist} ({album_info.track_count} tracks)")
         
-        base_dir = config.get_output_dir()
-        artist_dir = base_dir / utils.sanitize_filename(album_info.artist)
-        album_dir = artist_dir / utils.sanitize_filename(album_info.album)
-        utils.ensure_dir(album_dir)
+        album_dir = service.album_dir_for(album_info)
         
         tracks = get_tracks(album_info.collection_id)
         if not tracks:
@@ -154,16 +147,16 @@ def download_album(artist: str, album_name: Optional[str] = None):
                 console.print("[bold yellow]Cancelled by user.[/]")
                 return
             
-        cover_path = album_dir / "cover.jpg"
-        if not cover_path.exists():
-            console.print("[dim]Downloading cover art...[/]")
-            download_cover_art(album_info.cover_url_hq, cover_path)
-            
+        console.print("[dim]Preparing album folder and cover art...[/]")
+        layout = service.prepare_album(album_info, tracks)
+        track_path = layout.path_for
+        track_label = layout.label_for
+
         # Step 3: Track Selection & Confirmation Loop
         exit_to_outer = False
         while True:
             db.sync_from_disk()
-            downloaded_tracks = db.get_downloaded_track_numbers(album_info.collection_id)
+            downloaded_tracks = db.get_downloaded_track_keys(album_info.collection_id)
             existing_elsewhere = db.find_tracks_in_other_albums(
                 artist=album_info.artist,
                 tracks=tracks,
@@ -179,14 +172,9 @@ def download_album(artist: str, album_name: Optional[str] = None):
                 duration_fmt = utils.format_duration(t.duration_ms)
                 
                 # Check if already downloaded on disk or db
-                filename = config.TRACK_NAMING_TEMPLATE.format(
-                    track_number=t.track_number,
-                    title=utils.sanitize_filename(t.title),
-                    ext=config.AUDIO_FORMAT
-                )
-                file_path = album_dir / filename
-                is_downloaded = (t.track_number in downloaded_tracks) or file_path.exists()
-                other_albums = existing_elsewhere.get(t.track_number, [])
+                track_key = (t.disc_number, t.track_number)
+                is_downloaded = (track_key in downloaded_tracks) or track_path(t).exists()
+                other_albums = existing_elsewhere.get(track_key, [])
                 
                 if is_downloaded:
                     badge = " [✓ Downloaded]"
@@ -202,7 +190,7 @@ def download_album(artist: str, album_name: Optional[str] = None):
                     badge = ""
                     should_check = True
                 
-                label = f"{t.track_number:02d}. {t.title} ({duration_fmt}, {est_size}){badge}"
+                label = f"{track_label(t)}. {t.title} ({duration_fmt}, {est_size}){badge}"
                 choices.append(questionary.Choice(title=label, value=t, checked=should_check))
             
             total_album_size = utils.calculate_estimated_size(total_album_ms)
@@ -263,7 +251,7 @@ def download_album(artist: str, album_name: Optional[str] = None):
             for t in selected_tracks:
                 total_ms += t.duration_ms
                 table.add_row(
-                    str(t.track_number), 
+                    track_label(t),
                     t.title, 
                     utils.format_duration(t.duration_ms),
                     utils.calculate_estimated_size(t.duration_ms)
@@ -318,87 +306,31 @@ def download_album(artist: str, album_name: Optional[str] = None):
                     album_task = progress.add_task("[bold green]Overall Progress...", total=len(selected_tracks))
                     track_task = progress.add_task("[cyan]Preparing...", total=100)
                     
+                    stage_view = {
+                        "skipped": (100, "[dim green]Skipping:[/]", "[dim green]✓ Skipped (exists):[/]"),
+                        "searching": (10, "[cyan]Searching YT:[/]", None),
+                        "downloading": (40, "[yellow]Downloading:[/]", None),
+                        "lyrics": (75, "[magenta]Fetching lyrics:[/]", None),
+                        "tagging": (90, "[blue]Embedding tags:[/]", None),
+                        "done": (100, "[green]Completed:[/]", "[green]✓ Completed:[/]"),
+                        "not_found": (100, "[red]Not found:[/]", "[red]❌ Not found on YT:[/]"),
+                        "failed": (100, "[red]Failed:[/]", "[red]❌ Download failed:[/]"),
+                    }
                     for track in selected_tracks:
-                        track_desc = f"{track.track_number:02d}. {track.title}"
-                        
-                        filename = config.TRACK_NAMING_TEMPLATE.format(
-                            track_number=track.track_number,
-                            title=utils.sanitize_filename(track.title),
-                            ext=config.AUDIO_FORMAT
-                        )
-                        file_path = album_dir / filename
-                        
-                        if file_path.exists():
-                            db.record_download(
-                                collection_id=album_info.collection_id,
-                                artist=album_info.artist,
-                                album=album_info.album,
-                                track_count=album_info.track_count,
-                                year=album_info.year,
-                                folder_path=album_dir,
-                                track_number=track.track_number,
-                                title=track.title,
-                                file_path=file_path
-                            )
-                            progress.update(track_task, completed=100, description=f"[dim green]Skipping:[/] {track_desc}")
-                            progress.console.print(f"[dim green]✓ Skipped (exists):[/] {track_desc}")
-                            progress.advance(album_task)
+                        track_desc = f"{track_label(track)}. {track.title}"
+
+                        def on_stage(stage: str, detail: Optional[str] = None, track_desc: str = track_desc) -> None:
+                            completed, prefix, line = stage_view[stage]
+                            progress.update(track_task, completed=completed, description=f"{prefix} {track_desc}")
+                            if line:
+                                progress.console.print(f"{line} {track_desc}")
+                            if detail:
+                                progress.console.print(f"   [dim]{escape(detail)}[/]")
+
+                        outcome = service.download_track(layout, track, on_stage)
+                        if outcome in ("done", "skipped"):
                             success_count += 1
-                            continue
-                            
-                        progress.update(track_task, completed=10, description=f"[cyan]Searching YT:[/] {track_desc}")
-                        expected_duration_s = track.duration_ms // 1000 if track.duration_ms else None
-                        yt_url = search_track(album_info.artist, track.title, expected_duration_s=expected_duration_s)
-                        
-                        if not yt_url:
-                            progress.console.print(f"[red]❌ Not found on YT:[/] {track_desc}")
-                            progress.advance(album_task)
-                            continue
-                            
-                        progress.update(track_task, completed=40, description=f"[yellow]Downloading:[/] {track_desc}")
-                        dl_success = download_audio(yt_url, file_path)
-                        
-                        if not dl_success:
-                            progress.console.print(f"[red]❌ Download failed:[/] {track_desc}")
-                            progress.advance(album_task)
-                            continue
-                            
-                        progress.update(track_task, completed=75, description=f"[magenta]Fetching lyrics:[/] {track_desc}")
-                        lyrics_data = fetch_lyrics(
-                            track_name=track.title,
-                            artist_name=album_info.artist,
-                            album_name=album_info.album,
-                            duration_s=track.duration_ms // 1000 if track.duration_ms else None
-                        )
-                        
-                        progress.update(track_task, completed=90, description=f"[blue]Embedding tags:[/] {track_desc}")
-                        embed_metadata(
-                            file_path=file_path, 
-                            track=track, 
-                            cover_path=cover_path, 
-                            total_tracks=len(tracks),
-                            plain_lyrics=lyrics_data.plain_lyrics,
-                            synced_lyrics=lyrics_data.synced_lyrics
-                        )
-                        
-                        db.record_download(
-                            collection_id=album_info.collection_id,
-                            artist=album_info.artist,
-                            album=album_info.album,
-                            track_count=album_info.track_count,
-                            year=album_info.year,
-                            folder_path=album_dir,
-                            track_number=track.track_number,
-                            title=track.title,
-                            file_path=file_path
-                        )
-                        
-                        progress.update(track_task, completed=100, description=f"[green]Completed:[/] {track_desc}")
-                        progress.console.print(f"[green]✓ Completed:[/] {track_desc}")
                         progress.advance(album_task)
-                        success_count += 1
-                        
-                        time.sleep(1)
 
                 console.print(f"\n[bold green]✅ Download complete! Downloaded {success_count}/{len(selected_tracks)} tracks.[/]")
                 console.print(f"Check your files at: [bold cyan]{album_dir}[/]\n")

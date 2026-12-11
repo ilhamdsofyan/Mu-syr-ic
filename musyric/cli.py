@@ -4,7 +4,7 @@ import typer
 from rich.console import Console
 
 # Fix for Windows UnicodeEncodeError with emojis
-if sys.stdout.encoding.lower() != 'utf-8':
+if sys.stdout and sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     try:
         sys.stdout.reconfigure(encoding='utf-8')
         sys.stderr.reconfigure(encoding='utf-8')

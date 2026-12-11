@@ -1,0 +1,261 @@
+"""UI-free download engine shared by the terminal app (downloader.py) and the desktop sidecar (sidecar.py)."""
+import os
+import re
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol
+
+from . import config, db, utils
+from .itunes_client import AlbumInfo, TrackInfo, download_cover_art, get_artist_albums, get_tracks
+from .lyrics_client import fetch_lyrics
+from .metadata import embed_metadata
+from .youtube_client import DURATION_TOLERANCE_S, SearchError, download_audio, search_track
+
+class StageCallback(Protocol):
+    """Receives each stage of a track, in order. Final stages: skipped, done, not_found, failed.
+
+    `detail` is a short human-readable note: the reason for "failed", or a warning on "done".
+    """
+
+    def __call__(self, stage: str, detail: Optional[str] = None) -> None: ...
+
+
+PARTIAL_DIR_NAME = ".musyric-partial"
+UNCERTAIN_MATCH = "Uncertain YouTube match. Listen to check it is the right song."
+LENGTH_MISMATCH = "The audio length differs from the album version, so synced lyrics may be off."
+
+
+def _audio_seconds(path: Path) -> Optional[float]:
+    try:
+        from mutagen.mp4 import MP4
+        return float(MP4(str(path)).info.length)
+    except Exception:
+        return None
+
+
+def _short_reason(err: Exception) -> str:
+    text = " ".join(str(err).split())
+    return text[:200] or type(err).__name__
+
+
+@dataclass
+class AlbumLayout:
+    album: AlbumInfo
+    tracks: List[TrackInfo]
+    album_dir: Path
+    cover_path: Path
+    total_discs: int
+
+    @property
+    def multi_disc(self) -> bool:
+        return self.total_discs > 1
+
+    def path_for(self, track: TrackInfo) -> Path:
+        return self.album_dir / utils.track_filename(
+            track.track_number, track.title, config.AUDIO_FORMAT,
+            disc_number=track.disc_number, multi_disc=self.multi_disc,
+        )
+
+    def label_for(self, track: TrackInfo) -> str:
+        return f"{track.disc_number}-{track.track_number:02d}" if self.multi_disc else f"{track.track_number:02d}"
+
+    def tracks_on_disc(self, disc_number: int) -> int:
+        return sum(1 for t in self.tracks if t.disc_number == disc_number)
+
+
+def album_dir_for(album: AlbumInfo) -> Path:
+    return config.get_output_dir() / utils.sanitize_filename(album.artist) / utils.sanitize_filename(album.album)
+
+
+def prepare_album(album: AlbumInfo, tracks: List[TrackInfo]) -> AlbumLayout:
+    """Creates the album folder and fetches the cover once. `tracks` must be non-empty."""
+    album_dir = utils.ensure_dir(album_dir_for(album))
+    cover_path = album_dir / "cover.jpg"
+    if not cover_path.exists():
+        download_cover_art(album.cover_url_hq, cover_path)
+    return AlbumLayout(album, tracks, album_dir, cover_path, max(t.disc_number for t in tracks))
+
+
+def _record(layout: AlbumLayout, track: TrackInfo, file_path: Path) -> None:
+    a = layout.album
+    db.record_download(
+        collection_id=a.collection_id, artist=a.artist, album=a.album, track_count=a.track_count,
+        year=a.year, folder_path=layout.album_dir, track_number=track.track_number, title=track.title,
+        file_path=file_path, disc_number=track.disc_number,
+    )
+
+
+def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallback,
+                   url: Optional[str] = None) -> str:
+    """Downloads, tags and records one track. Returns the final stage.
+
+    `url` skips the YouTube search and downloads that video instead (the user picked it). It also
+    replaces an existing file, which is how the user fixes a wrong match.
+    """
+    file_path = layout.path_for(track)
+    if file_path.exists() and url is None:
+        _record(layout, track, file_path)
+        on_stage("skipped")
+        return "skipped"
+
+    duration_s = track.duration_ms // 1000 if track.duration_ms else None
+    warning: Optional[str] = None
+    trim_offtopic = False
+    if url is None:
+        on_stage("searching")
+        try:
+            match = search_track(layout.album.artist, track.title, expected_duration_s=duration_s)
+        except SearchError as err:
+            on_stage("failed", f"YouTube search failed: {_short_reason(err)}")
+            return "failed"
+        if match is None:
+            on_stage("not_found", "YouTube search returned no results for this title.")
+            return "not_found"
+        url = match.url
+        if not match.confident:
+            warning = UNCERTAIN_MATCH
+        # Longer than the album: likely a video with an intro or skit; cut its non-music parts.
+        trim_offtopic = match.duration_diff is not None and match.duration_diff > DURATION_TOLERANCE_S
+
+    on_stage("downloading")
+    # Download beside the album, then move into place: an interrupted download never leaves a
+    # half file under the final name (which the next run would skip as "already on disk").
+    # The folder is one level deeper than sync_from_disk and the album "*.m4a" counts look.
+    partial_dir = utils.ensure_dir(layout.album_dir / PARTIAL_DIR_NAME)
+    partial_path = partial_dir / file_path.name
+    if not download_audio(url, partial_path, trim_offtopic=trim_offtopic) or not partial_path.is_file():
+        on_stage("failed", "Download failed. YouTube may be asking for sign-in cookies; see the log.")
+        return "failed"
+    os.replace(partial_path, file_path)
+    try:
+        partial_dir.rmdir()  # only succeeds when empty; leftover .part files let yt-dlp resume
+    except OSError:
+        pass
+
+    # Lyrics must fit the audio we actually have, so match them on the file's real length.
+    actual_s = _audio_seconds(file_path)
+    if actual_s is not None and duration_s and abs(actual_s - duration_s) > DURATION_TOLERANCE_S:
+        warning = LENGTH_MISMATCH
+    on_stage("lyrics")
+    lyrics = fetch_lyrics(track_name=track.title, artist_name=layout.album.artist, album_name=layout.album.album,
+                          duration_s=round(actual_s) if actual_s else duration_s)
+
+    on_stage("tagging")
+    embed_metadata(
+        file_path=file_path, track=track, cover_path=layout.cover_path,
+        total_tracks=layout.tracks_on_disc(track.disc_number), total_discs=layout.total_discs,
+        plain_lyrics=lyrics.plain_lyrics, synced_lyrics=lyrics.synced_lyrics,
+    )
+    _record(layout, track, file_path)
+    on_stage("done", warning)
+    time.sleep(1)  # be gentle with YouTube between tracks
+    return "done"
+
+
+# ---- Plain-data views for the desktop sidecar ----
+
+def album_to_dict(album: AlbumInfo) -> Dict[str, Any]:
+    return asdict(album)
+
+
+def album_from_dict(data: Dict[str, Any]) -> AlbumInfo:
+    """Builds an AlbumInfo from untrusted JSON, checking every field's type."""
+    def field(name: str, kind: type) -> Any:
+        value = data.get(name)
+        if not isinstance(value, kind) or isinstance(value, bool):
+            raise ValueError(f"album.{name} must be {kind.__name__}")
+        return value
+    return AlbumInfo(
+        collection_id=field("collection_id", int), artist=field("artist", str), album=field("album", str),
+        cover_url_hq=field("cover_url_hq", str), track_count=field("track_count", int), year=field("year", str),
+    )
+
+
+def list_albums(artist: str) -> List[Dict[str, Any]]:
+    albums = get_artist_albums(artist)
+    db.sync_from_disk()
+    result = []
+    for a in albums:
+        status = db.get_album_download_status(a.collection_id, a.track_count, artist=a.artist, album=a.album)
+        result.append({**album_to_dict(a), "downloaded_count": status["downloaded_count"],
+                       "is_complete": status["is_complete"]})
+    return result
+
+
+def list_tracks(album: AlbumInfo) -> Optional[List[Dict[str, Any]]]:
+    """Track list with download state; None when iTunes returns no tracks."""
+    tracks = get_tracks(album.collection_id)
+    if not tracks:
+        return None
+    db.sync_from_disk()
+    downloaded = db.get_downloaded_track_keys(album.collection_id)
+    elsewhere = db.find_tracks_in_other_albums(album.artist, tracks, album.collection_id, album.album)
+    multi_disc = max(t.disc_number for t in tracks) > 1
+    album_dir = album_dir_for(album)
+    result = []
+    for t in tracks:
+        key = (t.disc_number, t.track_number)
+        path = album_dir / utils.track_filename(t.track_number, t.title, config.AUDIO_FORMAT,
+                                                disc_number=t.disc_number, multi_disc=multi_disc)
+        result.append({
+            **asdict(t),
+            "downloaded": key in downloaded or path.exists(),
+            "also_in": elsewhere.get(key, []),
+        })
+    return result
+
+
+def settings_dict() -> Dict[str, Any]:
+    s = config.load_settings()
+    return {"music_dir": str(s.music_dir), "quality": s.quality, "qualities": list(config.QUALITIES)}
+
+
+def library_tracks(collection_id: int) -> List[Dict[str, Any]]:
+    """Playable tracks of a downloaded album, with the cover beside them when present."""
+    rows = db.get_album_tracks(collection_id)
+    result = []
+    for r in rows:
+        path = Path(r["file_path"])
+        cover = path.parent / "cover.jpg"
+        result.append({
+            "disc": r["disc_number"], "track": r["track_number"], "title": r["title"], "path": str(path),
+            "cover": str(cover) if cover.is_file() else None,
+            "has_lyrics": path.with_suffix(".lrc").is_file(),
+        })
+    return result
+
+
+MAX_LYRICS_BYTES = 512 * 1024
+_LRC_TIMESTAMP = re.compile(r"^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]", re.MULTILINE)
+
+
+def _inside_music_dir(raw: str) -> Path:
+    """Resolves a path from the UI and refuses anything outside the music folder or not an m4a file."""
+    root = config.get_output_dir().resolve()
+    path = Path(raw).resolve()
+    if path.suffix.lower() != f".{config.AUDIO_FORMAT}" or not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("That track is not in your music folder.")
+    return path
+
+
+def read_lyrics(raw_path: str) -> Dict[str, Optional[str]]:
+    """Synced lyrics from the .lrc beside the track, else plain lyrics from the .lrc or the m4a tag."""
+    path = _inside_music_dir(raw_path)
+    lrc = path.with_suffix(".lrc")
+    text: Optional[str] = None
+    if lrc.is_file() and lrc.stat().st_size <= MAX_LYRICS_BYTES:
+        text = lrc.read_text(encoding="utf-8", errors="replace")
+    if text and _LRC_TIMESTAMP.search(text):
+        return {"synced": text, "plain": None}
+    if text and text.strip():
+        return {"synced": None, "plain": text}
+    try:
+        from mutagen.mp4 import MP4
+        tag = MP4(path).get("\xa9lyr")
+    except Exception:
+        tag = None
+    plain = str(tag[0]) if tag else None
+    if plain and _LRC_TIMESTAMP.search(plain):
+        return {"synced": plain, "plain": None}
+    return {"synced": None, "plain": plain}

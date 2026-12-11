@@ -1,0 +1,419 @@
+"""Regression tests for the multi-disc, migration, cover download, TLS and LRCLIB fixes.
+
+Run: python -m unittest discover -s tests -v
+Every test points the data and music folders at a temporary directory; nothing touches ~/.musyric or ~/Music.
+"""
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
+
+import requests
+
+from musyric import config, db, itunes_client, lyrics_client, utils, youtube_client
+from musyric.itunes_client import TrackInfo
+
+V1_TRACKS_DDL = """
+    CREATE TABLE tracks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        collection_id INTEGER NOT NULL,
+        track_number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        downloaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(collection_id, track_number),
+        FOREIGN KEY(collection_id) REFERENCES albums(collection_id) ON DELETE CASCADE
+    )
+"""
+
+
+def make_track(disc: int, number: int, title: str) -> TrackInfo:
+    return TrackInfo(title=title, artist="Pink Floyd", album="The Wall", track_number=number,
+                     duration_ms=200_000, year="1979", genre="Rock", disc_number=disc)
+
+
+class TempDirsTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.data_dir = root / "data"
+        self.music_dir = root / "Music"
+        self.music_dir.mkdir()
+        patches = [
+            mock.patch.object(config, "DEFAULT_DATA_DIR", self.data_dir),
+            mock.patch.object(config, "DEFAULT_MUSIC_DIR", self.music_dir),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def audio_file(self, name: str) -> Path:
+        path = self.music_dir / "Pink Floyd" / "The Wall" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"not really audio")
+        return path
+
+
+class MultiDiscTests(TempDirsTestCase):
+    def test_same_track_number_on_two_discs_does_not_collide(self) -> None:
+        disc1 = self.audio_file("1-01 - In the Flesh.m4a")
+        disc2 = self.audio_file("2-01 - Hey You.m4a")
+        for disc, path, title in ((1, disc1, "In the Flesh?"), (2, disc2, "Hey You")):
+            db.record_download(1065975633, "Pink Floyd", "The Wall", 26, "1979", path.parent,
+                               track_number=1, title=title, file_path=path, disc_number=disc)
+
+        self.assertEqual(db.get_downloaded_track_keys(1065975633), {(1, 1), (2, 1)})
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0], 2)
+
+    def test_disc_two_is_not_marked_downloaded_when_only_disc_one_exists(self) -> None:
+        disc1 = self.audio_file("1-01 - In the Flesh.m4a")
+        db.record_download(1065975633, "Pink Floyd", "The Wall", 26, "1979", disc1.parent,
+                           track_number=1, title="In the Flesh?", file_path=disc1, disc_number=1)
+        self.assertNotIn((2, 1), db.get_downloaded_track_keys(1065975633))
+
+    def test_filenames(self) -> None:
+        self.assertEqual(utils.track_filename(1, "Hey You", "m4a"), "01 - Hey You.m4a")
+        self.assertEqual(utils.track_filename(1, "Hey You", "m4a", disc_number=2, multi_disc=True),
+                         "2-01 - Hey You.m4a")
+
+    def test_get_tracks_orders_by_disc_then_track(self) -> None:
+        payload = {"results": [
+            {"wrapperType": "track", "kind": "song", "trackName": "Hey You", "trackNumber": 1, "discNumber": 2},
+            {"wrapperType": "track", "kind": "song", "trackName": "In the Flesh?", "trackNumber": 1, "discNumber": 1},
+            {"wrapperType": "track", "kind": "song", "trackName": "The Thin Ice", "trackNumber": 2, "discNumber": 1},
+        ]}
+        response = mock.Mock(status_code=200)
+        response.json.return_value = payload
+        with mock.patch.object(itunes_client.requests, "get", return_value=response):
+            tracks = itunes_client.get_tracks(1065975633)
+        self.assertEqual([(t.disc_number, t.track_number) for t in tracks], [(1, 1), (1, 2), (2, 1)])
+
+
+class MigrationTests(TempDirsTestCase):
+    def test_v1_database_is_backed_up_and_migrated_without_losing_rows(self) -> None:
+        self.data_dir.mkdir()
+        db_path = self.data_dir / "history.db"
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("CREATE TABLE albums (collection_id INTEGER PRIMARY KEY, artist TEXT NOT NULL, "
+                         "album TEXT NOT NULL, track_count INTEGER, year TEXT, folder_path TEXT, "
+                         "last_downloaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+            conn.execute(V1_TRACKS_DDL)
+            conn.execute("INSERT INTO albums (collection_id, artist, album) VALUES (7, 'A', 'B')")
+            conn.executemany("INSERT INTO tracks (collection_id, track_number, title, file_path) VALUES (7, ?, ?, ?)",
+                             [(1, "One", "/x/01 - One.m4a"), (2, "Two", "/x/02 - Two.m4a")])
+
+        db.init_db()
+        db.init_db()  # second run must be a no-op
+
+        with closing(sqlite3.connect(db_path)) as conn:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(tracks)")]
+            rows = conn.execute("SELECT disc_number, track_number, title FROM tracks ORDER BY track_number").fetchall()
+        self.assertIn("disc_number", cols)
+        self.assertEqual(rows, [(1, 1, "One"), (1, 2, "Two")])
+
+        backups = list(self.data_dir.glob("history.db.bak-v1-*"))
+        self.assertEqual(len(backups), 1)
+        with closing(sqlite3.connect(backups[0])) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0], 2)
+
+    def test_fresh_database_has_no_backup(self) -> None:
+        db.init_db()
+        self.assertEqual(list(self.data_dir.glob("*.bak-*")), [])
+
+
+class SyncFromDiskTests(TempDirsTestCase):
+    def test_untagged_files_get_their_number_from_the_filename_and_unnumbered_ones_are_skipped(self) -> None:
+        self.audio_file("03 - Three.m4a")
+        self.audio_file("2-04 - Four.m4a")
+        self.audio_file("No Number.m4a")
+        fake_mp4 = mock.Mock(side_effect=lambda path: {})
+        with mock.patch("mutagen.mp4.MP4", fake_mp4):
+            db.sync_from_disk()
+        with closing(db.get_connection()) as conn:
+            rows = conn.execute("SELECT collection_id, disc_number, track_number FROM tracks "
+                                "ORDER BY disc_number, track_number").fetchall()
+        self.assertEqual([(r[1], r[2]) for r in rows], [(1, 3), (2, 4)])
+        self.assertTrue(all(r[0] < 0 for r in rows), "synthetic ids must be negative")
+
+
+class CoverDownloadTests(TempDirsTestCase):
+    def test_failed_download_leaves_no_cover_and_no_part_file(self) -> None:
+        out = self.music_dir / "cover.jpg"
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.iter_content.side_effect = requests.ConnectionError("cut off")
+        with mock.patch.object(itunes_client.requests, "get", return_value=response) as get:
+            self.assertFalse(itunes_client.download_cover_art("https://example.invalid/c.jpg", out))
+        self.assertIn("timeout", get.call_args.kwargs)
+        self.assertFalse(out.exists())
+        self.assertFalse((self.music_dir / "cover.jpg.part").exists())
+
+
+class SecurityTests(unittest.TestCase):
+    def test_tls_verification_is_not_disabled(self) -> None:
+        opts = youtube_client._build_base_ydl_opts()
+        self.assertNotIn("nocheckcertificate", opts)
+
+    def test_bundled_ffmpeg_folder_is_passed_to_yt_dlp(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict("os.environ", {"MUSYRIC_FFMPEG_DIR": folder}):
+            self.assertEqual(youtube_client._build_base_ydl_opts()["ffmpeg_location"], folder)
+        with mock.patch.dict("os.environ", {"MUSYRIC_FFMPEG_DIR": "Z:/does/not/exist"}):
+            self.assertNotIn("ffmpeg_location", youtube_client._build_base_ydl_opts())
+
+    def test_lyrics_requests_send_no_credentials_unless_configured(self) -> None:
+        response = mock.Mock(status_code=404)
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(lyrics_client.requests, "get", return_value=response) as get:
+            lyrics_client.fetch_lyrics("Hey You", "Pink Floyd")
+        for call in get.call_args_list:
+            self.assertEqual(set(call.kwargs["headers"]), {"User-Agent"})
+
+
+def fake_ydl(*results: object) -> mock.MagicMock:
+    """A YoutubeDL stand-in whose extract_info returns (or raises) each result in turn."""
+    ydl = mock.MagicMock()
+    ydl.__enter__.return_value.extract_info.side_effect = list(results)
+    return mock.MagicMock(return_value=ydl)
+
+
+def yt_entry(video_id: str, title: str, channel: str, duration: int) -> dict:
+    return {"url": video_id, "title": title, "channel": channel, "duration": duration}
+
+
+class SearchOutcomeTests(unittest.TestCase):
+    def search(self, *results: object, music: object = ()):
+        with mock.patch.object(youtube_client.yt_dlp, "YoutubeDL", fake_ydl(*results)), \
+                mock.patch.object(youtube_client, "_search_music", mock.Mock(return_value=list(music))):
+            return youtube_client.search_track("Pink Floyd", "Hey You", expected_duration_s=280)
+
+    def test_search_errors_are_not_reported_as_no_results(self) -> None:
+        with self.assertRaises(youtube_client.SearchError):
+            self.search(RuntimeError("Sign in to confirm you're not a bot"), RuntimeError("HTTP 429"))
+
+    def test_one_failed_query_and_one_empty_query_is_still_an_error(self) -> None:
+        with self.assertRaises(youtube_client.SearchError):
+            self.search(RuntimeError("timed out"), {"entries": []})
+
+    def test_empty_results_mean_not_found(self) -> None:
+        self.assertIsNone(self.search({"entries": []}, {"entries": []}))
+
+    def test_confident_match_is_flagged_confident(self) -> None:
+        match = self.search({"entries": [yt_entry("abc", "Hey You", "Pink Floyd - Topic", 280)]})
+        self.assertEqual(match.url, "https://www.youtube.com/watch?v=abc")
+        self.assertTrue(match.confident)
+
+    def test_weak_best_guess_is_returned_but_flagged(self) -> None:
+        weak = {"entries": [yt_entry("zzz", "Hey You (karaoke)", "Sing Along", 150)]}
+        match = self.search(weak, weak)
+        self.assertEqual(match.url, "https://www.youtube.com/watch?v=zzz")
+        self.assertFalse(match.confident)
+
+    def test_high_scoring_video_of_the_wrong_length_is_not_confident(self) -> None:
+        # Official channel, right title, but a 20 s intro: lyrics would drift, so it must be flagged.
+        mv = {"entries": [yt_entry("mv1", "Pink Floyd - Hey You (Official Audio)", "Pink Floyd VEVO", 300)]}
+        match = self.search(mv, mv)
+        self.assertFalse(match.confident)
+        self.assertEqual(match.duration_diff, 20)
+
+    def test_right_length_beats_higher_score_of_the_wrong_length(self) -> None:
+        entries = {"entries": [
+            yt_entry("mv1", "Pink Floyd - Hey You (Official Audio)", "Pink Floyd VEVO", 300),
+            yt_entry("ok1", "Hey You", "Pink Floyd", 281),
+        ]}
+        match = self.search(entries, entries)
+        self.assertEqual(match.url, "https://www.youtube.com/watch?v=ok1")
+        self.assertTrue(match.confident)
+
+    def test_music_video_keywords_lower_the_score(self) -> None:
+        plain = youtube_client.score_candidate(yt_entry("a", "Hey You", "Pink Floyd", 280), "Pink Floyd", "Hey You", 280)
+        video = youtube_client.score_candidate(yt_entry("b", "Hey You (Official Music Video)", "Pink Floyd", 280),
+                                               "Pink Floyd", "Hey You", 280)
+        self.assertLess(video, plain)
+
+    def test_youtube_music_song_of_the_right_length_skips_the_video_search(self) -> None:
+        song = {"url": "https://www.youtube.com/watch?v=song", "title": "Hey You", "channel": "Pink Floyd", "duration": 280}
+        ydl_class = fake_ydl()
+        with mock.patch.object(youtube_client.yt_dlp, "YoutubeDL", ydl_class), \
+                mock.patch.object(youtube_client, "_search_music", mock.Mock(return_value=[(120.0, song)])):
+            match = youtube_client.search_track("Pink Floyd", "Hey You", expected_duration_s=280)
+        self.assertEqual(match.url, "https://www.youtube.com/watch?v=song")
+        self.assertTrue(match.confident)
+        ydl_class.return_value.__enter__.return_value.extract_info.assert_not_called()
+
+    def test_music_search_looks_up_length_and_artist_of_each_hit(self) -> None:
+        ydl = mock.MagicMock()
+        ydl.extract_info.side_effect = [
+            {"entries": [{"id": "x1", "title": "Hey You"}]},
+            {"title": "Hey You", "channel": "Pink Floyd", "artists": ["Pink Floyd"], "duration": 280},
+        ]
+        scored = youtube_client._search_music(ydl, "Pink Floyd", "Hey You", 280)
+        self.assertEqual(len(scored), 1)
+        self.assertEqual(scored[0][1]["url"], "https://www.youtube.com/watch?v=x1")
+        self.assertEqual(scored[0][1]["duration"], 280)
+        self.assertGreaterEqual(scored[0][0], youtube_client.CONFIDENT_SCORE)
+
+
+class LyricsLengthTests(unittest.TestCase):
+    def test_synced_lyrics_of_another_length_are_dropped_but_plain_kept(self) -> None:
+        record = {"plainLyrics": "Hey you", "syncedLyrics": "[00:01.00]Hey you", "duration": 300}
+        found = lyrics_client._from_result(record, 280)
+        self.assertIsNone(found.synced_lyrics)
+        self.assertEqual(found.plain_lyrics, "Hey you")
+        self.assertEqual(lyrics_client._from_result(record, 299).synced_lyrics, "[00:01.00]Hey you")
+        self.assertIsNone(lyrics_client._from_result({"syncedLyrics": "[00:01.00]x", "duration": 100}, 280))
+
+
+class TrackRunnerTestCase(TempDirsTestCase):
+    def run_track(self, url: object = None, **patches: object):
+        from musyric import service
+        track = make_track(1, 1, "Hey You")
+        album_dir = self.music_dir / "Pink Floyd" / "The Wall"
+        album_dir.mkdir(parents=True, exist_ok=True)
+        layout = service.AlbumLayout(album=mock.Mock(artist="Pink Floyd", album="The Wall"), tracks=[track],
+                                     album_dir=album_dir, cover_path=album_dir / "cover.jpg", total_discs=1)
+        stages = []
+        with mock.patch.multiple(service, **patches):
+            outcome = service.download_track(layout, track, lambda s, d=None: stages.append((s, d)), url=url)
+        return outcome, stages
+
+
+class DownloadStageTests(TrackRunnerTestCase):
+    def test_search_error_ends_as_failed_with_reason(self) -> None:
+        outcome, stages = self.run_track(search_track=mock.Mock(side_effect=youtube_client.SearchError("HTTP 429")),
+                                         download_audio=mock.Mock())
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(stages[-1][0], "failed")
+        self.assertIn("HTTP 429", stages[-1][1])
+
+    def test_given_url_skips_search(self) -> None:
+        search, download = mock.Mock(), mock.Mock(return_value=False)
+        outcome, stages = self.run_track(url="https://www.youtube.com/watch?v=abc",
+                                         search_track=search, download_audio=download)
+        search.assert_not_called()
+        self.assertEqual(download.call_args.args[0], "https://www.youtube.com/watch?v=abc")
+        self.assertNotIn("searching", [s for s, _ in stages])
+        self.assertEqual(outcome, "failed")
+
+
+class LengthCheckTests(TrackRunnerTestCase):
+    def test_longer_match_is_trimmed_and_a_length_mismatch_is_reported(self) -> None:
+        from musyric import service
+
+        def fake_download(url: str, path: Path, trim_offtopic: bool = False) -> bool:
+            path.write_bytes(b"audio")
+            return True
+        download = mock.Mock(side_effect=fake_download)
+        lyrics = mock.Mock(return_value=lyrics_client.LyricsData())
+        match = youtube_client.SearchMatch("https://www.youtube.com/watch?v=mv", 90.0, False, duration_diff=20)
+        outcome, stages = self.run_track(search_track=mock.Mock(return_value=match), download_audio=download,
+                                         fetch_lyrics=lyrics, embed_metadata=mock.Mock(), _record=mock.Mock(),
+                                         _audio_seconds=mock.Mock(return_value=219.6), time=mock.Mock())
+        self.assertEqual(outcome, "done")
+        self.assertTrue(download.call_args.kwargs["trim_offtopic"])
+        self.assertEqual(lyrics.call_args.kwargs["duration_s"], 220)  # lyrics matched on the real file length
+        self.assertEqual(stages[-1], ("done", service.LENGTH_MISMATCH))
+
+
+class SettingsTests(TempDirsTestCase):
+    def test_defaults_then_saved_values(self) -> None:
+        self.assertEqual(config.load_settings().music_dir, self.music_dir)
+        other = self.music_dir.parent / "Elsewhere"
+        other.mkdir()
+        config.save_settings(music_dir=str(other), quality="192")
+        self.assertEqual(config.get_output_dir(), other.resolve())
+        self.assertEqual(config.get_audio_quality(), "192")
+
+    def test_unsafe_or_invalid_folders_are_refused(self) -> None:
+        drive_root = Path(self.music_dir.anchor)
+        for bad in [str(drive_root), str(Path.home()), "relative/folder", str(self.music_dir / "missing"), ""]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.save_settings(music_dir=bad)
+        with self.assertRaises(ValueError):
+            config.save_settings(quality="320")
+
+    def test_corrupt_settings_file_falls_back_to_defaults(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / config.SETTINGS_FILE_NAME).write_text("{not json", encoding="utf-8")
+        self.assertEqual(config.load_settings(), config.Settings(self.music_dir, config.DEFAULT_QUALITY))
+
+
+class LyricsAccessTests(TempDirsTestCase):
+    def test_synced_lrc_is_returned_and_paths_outside_music_are_refused(self) -> None:
+        from musyric import service
+        song = self.audio_file("01 - Hey You.m4a")
+        song.with_suffix(".lrc").write_text("[00:12.30]Hey you\n", encoding="utf-8")
+        self.assertEqual(service.read_lyrics(str(song))["synced"], "[00:12.30]Hey you\n")
+        outside = Path(self._tmp.name) / "data" / "secret.m4a"
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_bytes(b"x")
+        for bad in [str(outside), str(song.with_suffix(".lrc")), str(self.music_dir / ".." / "data" / "secret.m4a")]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                service.read_lyrics(bad)
+
+
+class ManualLinkTests(unittest.TestCase):
+    def test_only_https_youtube_links_are_accepted(self) -> None:
+        from musyric import sidecar
+        for good in ["https://www.youtube.com/watch?v=abc", "https://youtu.be/abc", "https://music.youtube.com/watch?v=x"]:
+            self.assertEqual(sidecar.validate_youtube_url(good), good)
+        for bad in ["http://www.youtube.com/watch?v=abc", "https://evil.example/watch?v=abc", "file:///C:/x",
+                    "https://www.youtube.com.evil.example/", "ytsearch:hey you", 42]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sidecar.validate_youtube_url(bad)
+
+
+class ReplaceViaPartialTests(TrackRunnerTestCase):
+    def test_link_replaces_existing_file_only_after_a_complete_download(self) -> None:
+        def fake_download(url: str, path: Path, trim_offtopic: bool = False) -> bool:
+            path.write_bytes(b"new audio")
+            return True
+        existing = self.audio_file("01 - Hey You.m4a")
+        outcome, _ = self.run_track(url="https://youtu.be/abc", search_track=mock.Mock(),
+                                    download_audio=fake_download, fetch_lyrics=mock.Mock(),
+                                    embed_metadata=mock.Mock(), _record=mock.Mock())
+        self.assertEqual(outcome, "done")
+        self.assertEqual(existing.read_bytes(), b"new audio")
+        self.assertFalse((existing.parent / ".musyric-partial").exists())
+
+    def test_failed_download_keeps_the_old_file(self) -> None:
+        existing = self.audio_file("01 - Hey You.m4a")
+        outcome, _ = self.run_track(url="https://youtu.be/abc", search_track=mock.Mock(),
+                                    download_audio=mock.Mock(return_value=False))
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(existing.read_bytes(), b"not really audio")
+
+
+class QueueTests(unittest.TestCase):
+    def test_jobs_run_in_order_and_a_queued_job_can_be_cancelled(self) -> None:
+        from musyric import sidecar
+        from musyric.itunes_client import AlbumInfo
+        ran, gate = [], __import__("threading").Event()
+
+        def fake_run(job):
+            gate.wait(5)
+            ran.append(job.job_id)
+
+        album = AlbumInfo(collection_id=1, artist="A", album="B", cover_url_hq="", track_count=1, year="")
+        q = sidecar.DownloadQueue()
+        with mock.patch.object(sidecar, "_run_job", fake_run), mock.patch.object(sidecar, "_emit"):
+            first = q.add(album, [(1, 1)], {})
+            second = q.add(album, [(1, 2)], {})
+            third = q.add(album, [(1, 3)], {})
+            self.assertEqual([first["position"], second["position"], third["position"]], [0, 1, 2])
+            q.cancel(second["job_id"])
+            gate.set()
+            for _ in range(100):
+                if not q.busy():
+                    break
+                __import__("time").sleep(0.02)
+        self.assertEqual(ran, [first["job_id"], third["job_id"]])
+        states = {j["job_id"]: j["state"] for j in q.snapshot()}
+        self.assertEqual(states[second["job_id"]], "cancelled")
+
+
+if __name__ == "__main__":
+    unittest.main()

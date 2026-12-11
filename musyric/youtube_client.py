@@ -1,8 +1,10 @@
 import re
 import shutil
 import time
+import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, Dict, Any, List, Tuple
 
 import yt_dlp
 from thefuzz import fuzz
@@ -15,6 +17,17 @@ BAD_KEYWORDS = [
     'ai cover', 'instrumental', 'guitar lesson', 'drum cover', 'vocal cover',
     'acoustic session', 'radio session'
 ]
+
+# Music videos often carry an intro, outro or skit that the album version does not, which shifts
+# every synced-lyric timestamp. Penalised unless the track title itself contains the words.
+VIDEO_KEYWORDS = {
+    'official video': 30.0, 'music video': 30.0, 'official mv': 30.0, 'mv': 30.0, 'm v': 30.0,
+    'video clip': 30.0, 'videoclip': 30.0, 'lyric video': 10.0, 'lyrics video': 10.0, 'visualizer': 10.0,
+}
+
+# Synced lyrics (LRCLIB) are timed to the album recording; a file more than this many seconds off
+# the album length is a different edit and its lyrics will drift.
+DURATION_TOLERANCE_S = 3
 
 def normalize_text(text: str) -> str:
     """Normalize text and common Indonesian historical orthography variations."""
@@ -34,6 +47,8 @@ def score_candidate(entry: Dict[str, Any], artist: str, track: str, expected_dur
     """
     title = entry.get('title', '')
     channel = entry.get('channel') or entry.get('uploader') or ''
+    # YouTube Music lists credited artists separately; count them as the channel for matching.
+    channel = ' '.join([channel, *(entry.get('artists') or [])]).strip()
     dur = entry.get('duration') or 0
 
     norm_artist = normalize_text(artist)
@@ -73,6 +88,12 @@ def score_candidate(entry: Dict[str, Any], artist: str, track: str, expected_dur
         if kw in norm_channel and kw not in norm_artist:
             score -= 50.0
 
+    padded_title = f' {norm_title} '
+    for kw, penalty in VIDEO_KEYWORDS.items():
+        if f' {kw} ' in padded_title and f' {kw} ' not in f' {norm_track} ':
+            score -= penalty
+            break
+
     # 5. Duration match (essential for studio version vs live / covers)
     if expected_duration_s and dur > 0:
         diff = abs(dur - expected_duration_s)
@@ -107,8 +128,11 @@ def _build_base_ydl_opts() -> Dict[str, Any]:
         'socket_timeout': 30,
         'retries': 3,
         'fragment_retries': 3,
-        'nocheckcertificate': True,
     }
+
+    ffmpeg_dir = config.get_ffmpeg_location()
+    if ffmpeg_dir:
+        opts['ffmpeg_location'] = str(ffmpeg_dir)
 
     cookies_file = config.get_cookies_path()
     if cookies_file:
@@ -120,8 +144,96 @@ def _build_base_ydl_opts() -> Dict[str, Any]:
 
     return opts
 
-def search_track(artist: str, track: str, expected_duration_s: Optional[int] = None) -> Optional[str]:
-    """Search for the best audio track on YouTube, prioritizing official releases and duration proximity."""
+CONFIDENT_SCORE = 50.0
+MUSIC_SONG_BONUS = 20.0
+MUSIC_RESOLVE_LIMIT = 3  # each YouTube Music hit costs one extra request (~1 s) to learn its length
+
+
+class SearchError(Exception):
+    """Every YouTube search query failed, so "no match" cannot be concluded."""
+
+
+@dataclass
+class SearchMatch:
+    url: str
+    score: float
+    confident: bool
+    # Seconds the match is longer (+) or shorter (-) than the album version; None when unknown.
+    duration_diff: Optional[int] = None
+
+
+def _entry_url(entry: Dict[str, Any]) -> Optional[str]:
+    url = entry.get('url') or entry.get('webpage_url')
+    if url and not url.startswith('http'):
+        url = f"https://www.youtube.com/watch?v={url}"
+    return url
+
+
+def _duration_diff(entry: Dict[str, Any], expected_duration_s: Optional[int]) -> Optional[int]:
+    dur = entry.get('duration')
+    if not expected_duration_s or not dur:
+        return None
+    return int(round(dur - expected_duration_s))
+
+
+def _best_match(scored: List[Tuple[float, Dict[str, Any]]], expected_duration_s: Optional[int]) -> Optional[SearchMatch]:
+    """Highest-scoring candidate. It is confident only when it scores well AND (when the album length
+    is known) its length is within DURATION_TOLERANCE_S, so a music video with a long intro can no
+    longer win as a "confident" match."""
+    ranked = sorted(scored, key=lambda x: x[0], reverse=True)
+    fallback: Optional[SearchMatch] = None
+    for score, entry in ranked:
+        url = _entry_url(entry)
+        if not url:
+            continue
+        diff = _duration_diff(entry, expected_duration_s)
+        fits = expected_duration_s is None or (diff is not None and abs(diff) <= DURATION_TOLERANCE_S)
+        if score >= CONFIDENT_SCORE and fits:
+            return SearchMatch(url, score, True, diff)
+        if fallback is None:
+            fallback = SearchMatch(url, score, False, diff)
+    return fallback
+
+
+def _search_music(ydl: Any, artist: str, track: str, expected_duration_s: Optional[int]) -> List[Tuple[float, Dict[str, Any]]]:
+    """YouTube Music "Songs" results: album audio (the same recording iTunes describes), not videos.
+    The flat search gives no length or artist, so the few best title matches are looked up one by one."""
+    query = urllib.parse.quote_plus(f"{artist} {track}")
+    info = ydl.extract_info(f"https://music.youtube.com/search?q={query}#songs", download=False)
+    entries = [e for e in (info or {}).get('entries') or [] if e and e.get('id')]
+    norm_track = normalize_text(track)
+    entries.sort(key=lambda e: fuzz.token_set_ratio(norm_track, normalize_text(e.get('title') or '')), reverse=True)
+    scored: List[Tuple[float, Dict[str, Any]]] = []
+    for e in entries[:MUSIC_RESOLVE_LIMIT]:
+        try:
+            full = ydl.extract_info(f"https://www.youtube.com/watch?v={e['id']}", download=False, process=False)
+        except Exception:
+            continue  # one unplayable hit must not sink the others
+        if not full:
+            continue
+        entry = {
+            'url': f"https://www.youtube.com/watch?v={e['id']}",
+            'title': full.get('title') or e.get('title') or '',
+            'channel': full.get('channel') or full.get('uploader') or '',
+            'artists': full.get('artists') or [],
+            'duration': full.get('duration'),
+        }
+        scored.append((score_candidate(entry, artist, track, expected_duration_s) + MUSIC_SONG_BONUS, entry))
+        best = _best_match(scored, expected_duration_s)
+        if best and best.confident:
+            break  # good enough: skip the remaining lookups
+    return scored
+
+
+def search_track(artist: str, track: str, expected_duration_s: Optional[int] = None) -> Optional[SearchMatch]:
+    """Find the album recording on YouTube: YouTube Music songs first, then regular YouTube search.
+
+    Returns None only when every search ran and found nothing. Raises SearchError when nothing
+    was found and any search failed (network, bot check, extractor breakage), because then
+    "not found" cannot be concluded.
+    A best guess that is weak or the wrong length is still returned, flagged confident=False, so the
+    caller can ask the user to check it.
+    """
     ydl_opts = {
         **_build_base_ydl_opts(),
         'format': 'bestaudio/best',
@@ -135,56 +247,65 @@ def search_track(artist: str, track: str, expected_duration_s: Optional[int] = N
         f"{artist} {track}"
     ]
 
-    all_scored = []
+    all_scored: List[Tuple[float, Dict[str, Any]]] = []
+    errors: List[Exception] = []
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            all_scored.extend(_search_music(ydl, artist, track, expected_duration_s))
+        except Exception as e:
+            errors.append(e)
+        best = _best_match(all_scored, expected_duration_s)
+        if best and best.confident:
+            return best
+
         for q in queries:
             try:
                 info = ydl.extract_info(q, download=False)
-                entries = [e for e in info.get('entries', []) if e]
-                if not entries:
-                    continue
-
-                for entry in entries:
-                    s = score_candidate(entry, artist, track, expected_duration_s)
-                    all_scored.append((s, entry))
-
-                all_scored.sort(key=lambda x: x[0], reverse=True)
-                top_score, top_entry = all_scored[0]
-
-                # Confident match found on primary search query
-                if top_score >= 50.0:
-                    best_url = top_entry.get('url') or top_entry.get('webpage_url')
-                    if best_url and not best_url.startswith('http'):
-                        best_url = f"https://www.youtube.com/watch?v={best_url}"
-                    return best_url
-            except Exception:
+            except Exception as e:
+                errors.append(e)
                 continue
+            entries = [e for e in (info or {}).get('entries') or [] if e]
+            for entry in entries:
+                all_scored.append((score_candidate(entry, artist, track, expected_duration_s), entry))
+            best = _best_match(all_scored, expected_duration_s)
+            if best and best.confident:
+                return best
 
-    if all_scored:
-        all_scored.sort(key=lambda x: x[0], reverse=True)
-        best_entry = all_scored[0][1]
-        best_url = best_entry.get('url') or best_entry.get('webpage_url')
-        if best_url and not best_url.startswith('http'):
-            best_url = f"https://www.youtube.com/watch?v={best_url}"
-        return best_url
-
+    best = _best_match(all_scored, expected_duration_s)
+    if best:
+        return best
+    if errors:
+        raise SearchError(str(errors[-1]))
     return None
 
-def download_audio(url: str, output_path: Path) -> bool:
-    ydl_opts = {
+def _download_opts(output_path: Path, trim_offtopic: bool) -> Dict[str, Any]:
+    postprocessors: List[Dict[str, Any]] = []
+    if trim_offtopic:
+        # SponsorBlock marks a video's non-music parts (intro talk, skits); ModifyChapters cuts them.
+        postprocessors.append({'key': 'SponsorBlock', 'categories': ['music_offtopic'], 'when': 'after_filter'})
+    postprocessors.append({
+        'key': 'FFmpegExtractAudio',
+        'preferredcodec': 'm4a',
+        'preferredquality': config.get_audio_quality(),
+    })
+    if trim_offtopic:
+        postprocessors.append({'key': 'ModifyChapters', 'remove_sponsor_segments': ['music_offtopic']})
+    return {
         **_build_base_ydl_opts(),
         'format': 'bestaudio[ext=m4a]/bestaudio/best',
         'outtmpl': str(output_path.with_suffix('')),
-        'postprocessors': [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'm4a',
-            'preferredquality': '256',
-        }],
+        'postprocessors': postprocessors,
     }
 
+
+def download_audio(url: str, output_path: Path, trim_offtopic: bool = False) -> bool:
+    """Download and convert to m4a. trim_offtopic cuts SponsorBlock "non-music" sections, for
+    matches that are longer than the album version (a music video with an intro). If SponsorBlock
+    cannot be reached, the download goes ahead untrimmed."""
     max_attempts = 3
     for attempt in range(max_attempts):
+        ydl_opts = _download_opts(output_path, trim_offtopic)
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:
                 ydl.download([url])
@@ -192,6 +313,8 @@ def download_audio(url: str, output_path: Path) -> bool:
             except Exception as e:
                 print(f"Download attempt {attempt + 1} failed: {e}")
                 err_lower = str(e).lower()
+                if trim_offtopic and "sponsorblock" in err_lower:
+                    trim_offtopic = False  # the trim is optional; never lose the song over it
                 if "sign in to confirm" in err_lower or "not a bot" in err_lower:
                     print(
                         "YouTube requires authentication cookies. "

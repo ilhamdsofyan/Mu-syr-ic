@@ -1,3 +1,4 @@
+import os
 import requests
 from dataclasses import dataclass
 from typing import Optional, List
@@ -12,6 +13,7 @@ class TrackInfo:
     duration_ms: int
     year: str
     genre: str
+    disc_number: int = 1
 
 @dataclass
 class AlbumInfo:
@@ -183,13 +185,14 @@ def get_tracks(collection_id: int) -> List[TrackInfo]:
                         track_number=item.get("trackNumber", 0),
                         duration_ms=item.get("trackTimeMillis", 0),
                         year=year,
-                        genre=item.get("primaryGenreName", "Unknown Genre")
+                        genre=item.get("primaryGenreName", "Unknown Genre"),
+                        disc_number=item.get("discNumber") or 1,
                     )
                     tracks.append(track)
-                    
+
             if tracks:
-                # Sort by track number
-                tracks.sort(key=lambda t: t.track_number)
+                # Track numbers restart on every disc, so order by disc first
+                tracks.sort(key=lambda t: (t.disc_number, t.track_number))
                 return tracks
         except Exception:
             continue
@@ -201,13 +204,17 @@ def download_cover_art(url: str, output_path: Path) -> bool:
     if not url:
         return False
         
+    # Write to a side file and rename at the end: a cut-off download must not leave a broken
+    # cover.jpg behind, because the caller skips the download whenever cover.jpg exists.
+    part_path = output_path.with_name(output_path.name + ".part")
     try:
-        response = requests.get(url, stream=True)
-        response.raise_for_status()
-        
-        with open(output_path, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
+        with requests.get(url, stream=True, timeout=(10, 30)) as response:
+            response.raise_for_status()
+            with open(part_path, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+        os.replace(part_path, output_path)
         return True
-    except Exception:
+    except (requests.RequestException, OSError):
+        part_path.unlink(missing_ok=True)
         return False

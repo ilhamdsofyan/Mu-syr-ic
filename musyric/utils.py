@@ -58,3 +58,10 @@ def normalize_track_title(title: str) -> str:
     t = t.replace('ch', 'h').replace('dj', 'j').replace('tj', 'c').replace('oe', 'u')
     t = re.sub(r'[^\w\s]', ' ', t)
     return ' '.join(t.split())
+
+def track_filename(track_number: int, title: str, ext: str, disc_number: int = 1, multi_disc: bool = False) -> str:
+    """Builds the on-disk track filename. Multi-disc albums get a disc prefix ("2-01 - Title.m4a"),
+    because track numbers restart on every disc; single-disc albums keep the original "01 - Title.m4a"."""
+    from .config import TRACK_NAMING_TEMPLATE
+    name = TRACK_NAMING_TEMPLATE.format(track_number=track_number, title=sanitize_filename(title), ext=ext)
+    return f"{disc_number}-{name}" if multi_disc else name
