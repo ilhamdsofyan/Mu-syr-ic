@@ -453,6 +453,41 @@ class FirstRunAndLibraryScopeTests(TempDirsTestCase):
         # CLI history keeps all albums regardless of the active folder.
         self.assertEqual({h["collection_id"] for h in db.get_all_history()}, {101, 202})
 
+    def test_library_all_tracks_returns_only_active_music_dir_across_albums(self) -> None:
+        from musyric import service
+        for cid, artist, album, track_no, title, with_lrc in [
+            (101, "Beta", "Second Album", 1, "B1", False),
+            (102, "Alpha", "First Album", 2, "A2", True),
+            (102, "Alpha", "First Album", 1, "A1", False),
+        ]:
+            folder = self.music_dir / artist / album
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{track_no:02d} - {title}.m4a"
+            path.write_bytes(b"audio")
+            if with_lrc:
+                path.with_suffix(".lrc").write_text("[00:01.00]A2\n", encoding="utf-8")
+            db.record_download(cid, artist, album, 2, "2020", folder, track_no, title, path)
+
+        alt_root = self.music_dir.parent / "MusicB"
+        other_folder = alt_root / "Other" / "Other Album"
+        other_folder.mkdir(parents=True)
+        other_path = other_folder / "01 - Outside.m4a"
+        other_path.write_bytes(b"audio")
+        db.record_download(999, "Other", "Other Album", 1, "2021", other_folder, 1, "Outside", other_path)
+
+        with mock.patch.object(db, "sync_from_disk"):
+            songs = service.library_all_tracks()
+
+        self.assertEqual(
+            [(s["artist"], s["album"], s["track"], s["title"], s["has_lyrics"]) for s in songs],
+            [
+                ("Alpha", "First Album", 1, "A1", False),
+                ("Alpha", "First Album", 2, "A2", True),
+                ("Beta", "Second Album", 1, "B1", False),
+            ],
+        )
+        self.assertTrue(all(s["collection_id"] in (101, 102) for s in songs))
+
 
 class LockedReplaceTests(TrackRunnerTestCase):
     def test_locked_file_replace_returns_failed_without_crashing(self) -> None:
@@ -482,6 +517,75 @@ class SidecarImportTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+
+class LyricsEnhancementTests(TempDirsTestCase):
+    def test_clean_track_title_strips_remake_and_edition_tags(self) -> None:
+        cases = {
+            "Lupa Bawa Nyali (Remake Version)": "Lupa Bawa Nyali",
+            "Hey You (2011 Remastered Version)": "Hey You",
+            "Song (Acoustic Version)": "Song",
+            "Song - Remake Version": "Song",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(lyrics_client.clean_track_title(raw), expected)
+
+    def test_fetch_lyrics_falls_back_to_lyrics_ovh_when_lrclib_empty(self) -> None:
+        def fake_get(url: str, **kwargs):
+            resp = mock.Mock()
+            if "api.lyrics.ovh" in url:
+                resp.status_code = 200
+                resp.json.return_value = {"lyrics": "Line one\nLine two"}
+            else:
+                resp.status_code = 404
+            return resp
+
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(lyrics_client.requests, "get", side_effect=fake_get) as get:
+            found = lyrics_client.fetch_lyrics("Yellow", "Coldplay")
+        self.assertEqual(found.plain_lyrics, "Line one\nLine two")
+        self.assertIsNone(found.synced_lyrics)
+        for call in get.call_args_list:
+            self.assertEqual(set(call.kwargs["headers"]), {"User-Agent"})
+
+    def test_save_lyrics_and_save_lyrics_offset(self) -> None:
+        from musyric import service
+        song = self.audio_file("01 - Hey You.m4a")
+        saved = service.save_lyrics(str(song), "[00:10.00]Hey you")
+        self.assertEqual(saved["synced"], "[00:10.00]Hey you\n")
+
+        updated = service.save_lyrics_offset(str(song), 500)
+        self.assertTrue(updated["synced"].startswith("[offset:+500]\n[00:10.00]Hey you"))
+
+        replaced = service.save_lyrics_offset(str(song), -200)
+        self.assertTrue(replaced["synced"].startswith("[offset:-200]\n[00:10.00]Hey you"))
+
+        cleared = service.save_lyrics_offset(str(song), 0)
+        self.assertEqual(cleared["synced"], "[00:10.00]Hey you\n")
+
+        with self.assertRaises(ValueError):
+            service.save_lyrics(str(self.data_dir / "outside.m4a"), "[00:01.00]x")
+        with self.assertRaises(ValueError):
+            service.save_lyrics_offset(str(song), 50_000)
+
+    def test_refetch_lyrics_saves_lrc_for_existing_song(self) -> None:
+        from musyric import service
+        song = self.audio_file("01 - Hey You.m4a")
+        fake_mp4 = mock.MagicMock()
+        fake_mp4.get.side_effect = lambda key, default=None: {
+            "\xa9nam": ["Hey You"],
+            "\xa9ART": ["Pink Floyd"],
+            "\xa9alb": ["The Wall"],
+        }.get(key, default)
+        fake_mp4.info.length = 280.2
+
+        with mock.patch("mutagen.mp4.MP4", return_value=fake_mp4), \
+                mock.patch.object(service, "fetch_lyrics",
+                                  return_value=lyrics_client.LyricsData(synced_lyrics="[00:05.00]Hey you")):
+            result = service.refetch_lyrics(str(song))
+        self.assertEqual(result, {"synced": "[00:05.00]Hey you\n", "plain": None})
+        self.assertTrue(song.with_suffix(".lrc").is_file())
 
 
 if __name__ == "__main__":

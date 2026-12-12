@@ -4,6 +4,7 @@ type Option<T extends string> = { value: T; label: string; hint?: string };
 
 type SegmentedControlProps<T extends string> = {
   label: string;
+  hideLabel?: boolean;
   value: T;
   options: readonly Option<T>[];
   disabled?: boolean;
@@ -11,11 +12,11 @@ type SegmentedControlProps<T extends string> = {
 };
 
 // A radio group drawn as segments: arrow keys move between options, as screen readers expect.
-export function SegmentedControl<T extends string>({ label, value, options, disabled = false, onChange }: SegmentedControlProps<T>) {
+export function SegmentedControl<T extends string>({ label, hideLabel = false, value, options, disabled = false, onChange }: SegmentedControlProps<T>) {
   const name = useId();
   return (
     <fieldset className="ui-segmented" disabled={disabled}>
-      <legend className="ui-field__label">{label}</legend>
+      <legend className={hideLabel ? "visually-hidden" : "ui-field__label"}>{label}</legend>
       <div className="ui-segmented__track">
         {options.map((o) => (
           <label key={o.value} className="ui-segmented__option">

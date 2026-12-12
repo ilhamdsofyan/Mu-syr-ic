@@ -280,7 +280,11 @@ METHODS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "settings": lambda _p: _publish_settings(),
     "set_settings": _set_settings,
     "library_tracks": lambda p: service.library_tracks(_require_int(p, "collection_id")),
+    "library_all_tracks": lambda _p: service.library_all_tracks(),
     "lyrics": lambda p: service.read_lyrics(_require_str(p, "path", max_len=1000)),
+    "save_lyrics": lambda p: service.save_lyrics(_require_str(p, "path", max_len=1000), _require_str(p, "text", max_len=60_000)),
+    "save_lyrics_offset": lambda p: service.save_lyrics_offset(_require_str(p, "path", max_len=1000), _require_int(p, "offset_ms")),
+    "refetch_lyrics": lambda p: service.refetch_lyrics(_require_str(p, "path", max_len=1000)),
 }
 
 
