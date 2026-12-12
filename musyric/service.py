@@ -258,8 +258,51 @@ def library_tracks(collection_id: int) -> List[Dict[str, Any]]:
     return result
 
 
+def _track_seconds(mp4_cls: Any, path: Path) -> Optional[float]:
+    if mp4_cls is None:
+        return None
+    try:
+        return round(float(mp4_cls(str(path)).info.length), 1)
+    except Exception:
+        return None
+
+
+def library_all_tracks() -> List[Dict[str, Any]]:
+    """All playable tracks inside the active music folder across every album."""
+    db.sync_from_disk()
+    root = config.get_output_dir().resolve()
+    rows = db.get_all_tracks()
+    try:
+        from mutagen.mp4 import MP4
+    except ImportError:
+        MP4 = None
+    result = []
+    for r in rows:
+        path = Path(r["file_path"])
+        if not _path_in_music_dir(path, root):
+            continue
+        cover = path.parent / "cover.jpg"
+        result.append({
+            "collection_id": r["collection_id"],
+            "artist": r["artist"],
+            "album": r["album"],
+            "year": (str(r["year"])[:4] or None) if r["year"] else None,
+            "duration": _track_seconds(MP4, path),
+            "disc": r["disc_number"],
+            "track": r["track_number"],
+            "title": r["title"],
+            "path": str(path),
+            "cover": str(cover) if cover.is_file() else None,
+            "has_lyrics": path.with_suffix(".lrc").is_file(),
+        })
+    return result
+
+
 MAX_LYRICS_BYTES = 512 * 1024
+MAX_OFFSET_MS = 30_000
 _LRC_TIMESTAMP = re.compile(r"^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]", re.MULTILINE)
+_OFFSET_LINE_RE = re.compile(r"^\s*\[offset:\s*[+-]?\d+\s*\]\r?\n?", re.IGNORECASE | re.MULTILINE)
+_TRACK_PREFIX_RE = re.compile(r"^(?:\d+-)?\d+\s*-\s*")
 
 
 def _inside_music_dir(raw: str) -> Path:
@@ -291,3 +334,71 @@ def read_lyrics(raw_path: str) -> Dict[str, Optional[str]]:
     if plain and _LRC_TIMESTAMP.search(plain):
         return {"synced": plain, "plain": None}
     return {"synced": None, "plain": plain}
+
+
+def _write_lrc_atomic(lrc_path: Path, text: str) -> None:
+    part = lrc_path.with_name(lrc_path.name + ".part")
+    with open(part, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.rstrip() + "\n")
+    os.replace(part, lrc_path)
+
+
+def save_lyrics(raw_path: str, text: str) -> Dict[str, Optional[str]]:
+    """Saves user-supplied .lrc or plain lyrics beside a track inside the music folder."""
+    path = _inside_music_dir(raw_path)
+    if not isinstance(text, str):
+        raise ValueError("Lyrics text must be a string.")
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("That lyrics file is empty.")
+    if len(cleaned.encode("utf-8")) > MAX_LYRICS_BYTES:
+        raise ValueError("Lyrics file is too large.")
+    _write_lrc_atomic(path.with_suffix(".lrc"), cleaned)
+    return read_lyrics(str(path))
+
+
+def save_lyrics_offset(raw_path: str, offset_ms: int) -> Dict[str, Optional[str]]:
+    """Bakes the [offset:+/-ms] tag into the track's .lrc file (or removes it when 0)."""
+    path = _inside_music_dir(raw_path)
+    if isinstance(offset_ms, bool) or not isinstance(offset_ms, int) or not (-MAX_OFFSET_MS <= offset_ms <= MAX_OFFSET_MS):
+        raise ValueError("Offset must be between -30000 and 30000 ms.")
+    synced = read_lyrics(str(path))["synced"]
+    if not synced:
+        raise ValueError("This track has no synced lyrics to adjust.")
+    body = _OFFSET_LINE_RE.sub("", synced).lstrip("\r\n")
+    updated = f"[offset:{offset_ms:+d}]\n{body}" if offset_ms != 0 else body
+    _write_lrc_atomic(path.with_suffix(".lrc"), updated)
+    return read_lyrics(str(path))
+
+
+def refetch_lyrics(raw_path: str) -> Dict[str, Optional[str]]:
+    """Re-queries online lyrics providers for an existing downloaded track and saves if found."""
+    path = _inside_music_dir(raw_path)
+    artist = path.parent.parent.name
+    album = path.parent.name
+    title = _TRACK_PREFIX_RE.sub("", path.stem)
+    duration_s: Optional[int] = None
+    audio = None
+    try:
+        from mutagen.mp4 import MP4
+        audio = MP4(path)
+        title = str(audio.get("\xa9nam", [title])[0])
+        artist = str(audio.get("\xa9ART", [artist])[0])
+        album = str(audio.get("\xa9alb", [album])[0])
+        if getattr(audio, "info", None) and getattr(audio.info, "length", None):
+            duration_s = round(float(audio.info.length))
+    except Exception:
+        audio = None
+
+    lyrics = fetch_lyrics(track_name=title, artist_name=artist, album_name=album, duration_s=duration_s)
+    lrc_text = lyrics.synced_lyrics or lyrics.plain_lyrics
+    if lrc_text:
+        _write_lrc_atomic(path.with_suffix(".lrc"), lrc_text)
+        tag_text = lyrics.plain_lyrics or lyrics.synced_lyrics
+        if audio is not None and tag_text:
+            try:
+                audio["\xa9lyr"] = tag_text
+                audio.save()
+            except Exception:
+                pass
+    return read_lyrics(str(path))

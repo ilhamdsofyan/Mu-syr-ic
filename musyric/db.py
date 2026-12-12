@@ -343,6 +343,18 @@ def get_album_tracks(collection_id: int) -> List[Dict[str, Any]]:
         ).fetchall()
     return [dict(r) for r in rows if Path(r["file_path"]).is_file()]
 
+def get_all_tracks() -> List[Dict[str, Any]]:
+    """All downloaded tracks whose files still exist on disk, joined with album/artist metadata."""
+    init_db()
+    with closing(get_connection()) as conn:
+        rows = conn.execute("""
+            SELECT t.collection_id, a.artist, a.album, a.year, t.disc_number, t.track_number, t.title, t.file_path
+            FROM tracks t
+            JOIN albums a ON t.collection_id = a.collection_id
+            ORDER BY LOWER(a.artist), LOWER(a.album), t.disc_number, t.track_number
+        """).fetchall()
+    return [dict(r) for r in rows if Path(r["file_path"]).is_file()]
+
 def get_all_history() -> List[Dict[str, Any]]:
     """Returns all downloaded albums with their track counts from SQLite."""
     init_db()

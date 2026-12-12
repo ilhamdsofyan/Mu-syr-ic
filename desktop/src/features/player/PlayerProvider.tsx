@@ -14,7 +14,7 @@ type PlayerApi = {
   error: boolean;
   /** Exact playback position, for animations that need more than the ~4 Hz time updates. */
   getTime: () => number;
-  playList: (items: PlayItem[], start: number) => void;
+  playList: (items: PlayItem[], start: number, shuffle?: boolean) => void;
   enqueue: (items: PlayItem[]) => void;
   playAt: (index: number) => void;
   toggle: () => void;
@@ -134,7 +134,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       getTime: () => audio.currentTime,
       canNext: hasNext(state),
       canPrevious: current !== null,
-      playList: (items, start) => dispatch({ type: "playList", items, start }),
+      playList: (items, start, shuffle) => dispatch({ type: "playList", items, start, shuffle }),
       enqueue: (items) => dispatch({ type: "enqueue", items }),
       playAt: (index) => dispatch({ type: "playAt", index }),
       toggle: () => (playing ? dispatch({ type: "pause" }) : resumeOrPlay()),

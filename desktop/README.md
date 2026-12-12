@@ -9,7 +9,7 @@ A Tauri v2 + React app around the Python engine in `../musyric`. The engine runs
 - Rust (stable, via rustup) and the MSVC build tools.
 - Node.js 20+ and pnpm.
 - Python 3.10+ with the repo's virtual environment: `python -m venv .venv`, then
-  `.venv\Scripts\pip install -r requirements.txt pyinstaller` (from the repo root).
+  `.venv\Scripts\pip install -r requirements.txt` (from the repo root; `pnpm build:sidecar` installs `pyinstaller` automatically if missing).
 
 ## Build
 

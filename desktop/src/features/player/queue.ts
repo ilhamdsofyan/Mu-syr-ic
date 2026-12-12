@@ -19,7 +19,7 @@ export type QueueState = {
 };
 
 export type QueueAction =
-  | { type: "playList"; items: PlayItem[]; start: number }
+  | { type: "playList"; items: PlayItem[]; start: number; shuffle?: boolean }
   | { type: "enqueue"; items: PlayItem[] }
   | { type: "playAt"; index: number }
   | { type: "next" }
@@ -73,9 +73,12 @@ export function queueReducer(s: QueueState, a: QueueAction): QueueState {
   switch (a.type) {
     case "playList": {
       if (a.items.length === 0) return s;
-      const start = Math.min(Math.max(a.start, 0), a.items.length - 1);
-      const order = s.shuffle ? shuffledFrom(a.items.length, start) : range(a.items.length);
-      return load({ ...s, queue: a.items, order }, s.shuffle ? 0 : start);
+      const shuffle = a.shuffle ?? s.shuffle;
+      const start = a.shuffle
+        ? Math.floor(Math.random() * a.items.length)
+        : Math.min(Math.max(a.start, 0), a.items.length - 1);
+      const order = shuffle ? shuffledFrom(a.items.length, start) : range(a.items.length);
+      return load({ ...s, shuffle, queue: a.items, order }, shuffle ? 0 : start);
     }
     case "enqueue": {
       if (a.items.length === 0) return s;

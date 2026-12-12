@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Button } from "../../components/ui/Button";
 import { Icon } from "../../components/ui/Icon";
+import { useToast } from "../../components/ui/Toast";
 import { useI18n } from "../../lib/i18n";
+import { errorText } from "../../lib/load";
 import { activeLineIndex, lrcOffsetSeconds, parseLrc, type LyricLine } from "../../lib/lrc";
 import { request } from "../../lib/sidecar";
 import { isLyrics, type Lyrics } from "../../lib/types";
@@ -14,7 +16,9 @@ const MANUAL_SCROLL_PAUSE_MS = 4000;
 const LAST_LINE_SECONDS = 5;
 const LEAD_SECONDS = 0.15; // light a line a hair early; LRC stamps tend to lag the voice
 const OFFSET_STEP_MS = 100;
-const OFFSET_LIMIT_MS = 5000;
+const OFFSET_COARSE_MS = 500;
+const OFFSET_LIMIT_MS = 30000;
+const MAX_IMPORT_BYTES = 48 * 1024;
 const OFFSET_STORAGE_KEY = "musyric.lyricOffset.v1";
 
 const reducedMotion = (): boolean => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -84,7 +88,13 @@ function formatOffset(ms: number): string {
   return ms > 0 ? `+${s}` : s;
 }
 
-function SyncedLyrics({ source, path }: { source: string; path: string }) {
+function SyncedLyrics({ source, path, onSaveOffset, savingOffset, actions }: {
+  source: string;
+  path: string;
+  onSaveOffset: (totalMs: number) => Promise<void>;
+  savingOffset: boolean;
+  actions: ReactNode;
+}) {
   const { t } = useI18n();
   const { seek, getTime, playing } = usePlayer();
   const { time, duration } = usePlayerTime();
@@ -115,23 +125,50 @@ function SyncedLyrics({ source, path }: { source: string; path: string }) {
 
   useEffect(() => {
     if (Date.now() < pausedUntil.current || active < 0) return;
-    const el = listRef.current?.children[active];
-    if (el instanceof HTMLElement) el.scrollIntoView({ block: "center", behavior: reducedMotion() ? "auto" : "smooth" });
+    const list = listRef.current;
+    const el = list?.children[active];
+    if (!list || !(el instanceof HTMLElement)) return;
+    const listRect = list.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const target = list.scrollTop + (elRect.top - listRect.top) - (list.clientHeight - elRect.height) / 2;
+    list.scrollTo({
+      top: Math.max(0, target),
+      behavior: reducedMotion() ? "auto" : "smooth",
+    });
   }, [active]);
 
-  if (lines.length === 0) return <p className="muted">{t("np.noTiming")}</p>;
+  if (lines.length === 0) return (
+    <div className="np-empty-lyrics">
+      <p className="muted">{t("np.noTiming")}</p>
+      {actions}
+    </div>
+  );
 
   // Scrolling by hand stops the auto-follow for a moment, so the list doesn't fight the user.
   const pauseFollow = () => { pausedUntil.current = Date.now() + MANUAL_SCROLL_PAUSE_MS; };
+  const fileOffsetMs = Math.round(fileOffset * 1000);
+  const save = () => {
+    void onSaveOffset(fileOffsetMs + offsetMs).then(() => setOffsetMs(0)).catch(() => undefined);
+  };
 
   return (
     <>
       <div className="np-sync" role="group" aria-label={t("np.sync")} title={t("np.syncHelp")}>
         <span className="eyebrow">{t("np.sync")}</span>
+        <Button variant="ghost" aria-label={t("np.syncLaterStep", { s: "0.5" })} onClick={() => setOffsetMs(offsetMs - OFFSET_COARSE_MS)}>{"\u2212"}0.5</Button>
         <Button variant="ghost" aria-label={t("np.syncLater")} onClick={() => setOffsetMs(offsetMs - OFFSET_STEP_MS)}>{"\u2212"}0.1</Button>
         <span className="num np-sync__value" aria-live="polite">{t("np.syncValue", { v: formatOffset(offsetMs) })}</span>
         <Button variant="ghost" aria-label={t("np.syncEarlier")} onClick={() => setOffsetMs(offsetMs + OFFSET_STEP_MS)}>+0.1</Button>
-        {offsetMs !== 0 && <Button variant="ghost" onClick={() => setOffsetMs(0)}>{t("np.syncReset")}</Button>}
+        <Button variant="ghost" aria-label={t("np.syncEarlierStep", { s: "0.5" })} onClick={() => setOffsetMs(offsetMs + OFFSET_COARSE_MS)}>+0.5</Button>
+        {fileOffsetMs !== 0 && <span className="muted num np-sync__file">{t("np.syncFileOffset", { v: formatOffset(fileOffsetMs) })}</span>}
+        {offsetMs !== 0 && (
+          <>
+            <Button variant="ghost" onClick={() => setOffsetMs(0)}>{t("np.syncReset")}</Button>
+            <Button variant="ghost" busy={savingOffset} onClick={save}>{t("np.syncSave")}</Button>
+          </>
+        )}
+        <span className="muted np-sync__hint">{t("np.syncHint")}</span>
+        {actions}
       </div>
       <ol ref={listRef} className="np-lyrics" onWheel={pauseFollow} onTouchMove={pauseFollow}>
         {lines.map((l, i) => {
@@ -154,8 +191,11 @@ function SyncedLyrics({ source, path }: { source: string; path: string }) {
 
 function LyricsPane() {
   const { t, engine } = useI18n();
+  const notify = useToast();
   const { current } = usePlayer();
   const [load, setLoad] = useState<LyricsLoad>({ state: "loading" });
+  const [busy, setBusy] = useState<"refetch" | "import" | "save" | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const path = current?.path;
 
   useEffect(() => {
@@ -164,22 +204,107 @@ function LyricsPane() {
     setLoad({ state: "loading" });
     request("lyrics", { path }, isLyrics)
       .then((data) => !cancelled && setLoad({ state: "ok", data }))
-      .catch((err: unknown) => !cancelled && setLoad({ state: "error", message: err instanceof Error ? err.message : String(err) }));
+      .catch((err: unknown) => !cancelled && setLoad({ state: "error", message: errorText(err) }));
     return () => { cancelled = true; };
   }, [path]);
 
+  async function onPickFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.currentTarget.files?.[0];
+    e.currentTarget.value = "";
+    if (!file || !path) return;
+    if (file.size > MAX_IMPORT_BYTES) {
+      notify({ message: t("np.importTooBig"), tone: "error", key: "lyrics-action" });
+      return;
+    }
+    const text = await file.text();
+    if (!text.trim()) {
+      notify({ message: t("np.importEmpty"), tone: "error", key: "lyrics-action" });
+      return;
+    }
+    setBusy("import");
+    try {
+      const data = await request("save_lyrics", { path, text }, isLyrics);
+      setLoad({ state: "ok", data });
+      notify({ message: t("np.importSaved"), tone: "success", key: "lyrics-action" });
+    } catch (err) {
+      notify({ message: engine(errorText(err)), tone: "error", key: "lyrics-action" });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onRefetch() {
+    if (!path) return;
+    setBusy("refetch");
+    try {
+      const data = await request("refetch_lyrics", { path }, isLyrics);
+      setLoad({ state: "ok", data });
+      const found = Boolean(data.synced || data.plain);
+      notify({ message: t(found ? "np.refetchFound" : "np.refetchNotFound"), tone: found ? "success" : "info", key: "lyrics-action" });
+    } catch (err) {
+      notify({ message: engine(errorText(err)), tone: "error", key: "lyrics-action" });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onSaveOffset(totalMs: number) {
+    if (!path) return;
+    setBusy("save");
+    try {
+      const data = await request("save_lyrics_offset", { path, offset_ms: totalMs }, isLyrics);
+      setLoad({ state: "ok", data });
+      notify({ message: t("np.syncSaved"), tone: "success", key: "lyrics-action" });
+    } catch (err) {
+      notify({ message: engine(errorText(err)), tone: "error", key: "lyrics-action" });
+      throw err;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const actions = (
+    <span className="np-actions">
+      <input ref={fileRef} type="file" accept=".lrc,.txt,text/plain" hidden onChange={(e) => void onPickFile(e)} />
+      <Button variant="ghost" busy={busy === "refetch"} disabled={busy !== null} onClick={() => void onRefetch()}>
+        {busy === "refetch" ? t("np.refetching") : t("np.refetch")}
+      </Button>
+      <Button variant="ghost" busy={busy === "import"} disabled={busy !== null} onClick={() => fileRef.current?.click()}>
+        {t("np.importLrc")}
+      </Button>
+    </span>
+  );
+
   if (load.state === "loading") return <p className="muted">{t("np.loadingLyrics")}</p>;
   if (load.state === "error") return <p className="error" role="alert">{engine(load.message)}</p>;
-  if (load.data.synced && path) return <SyncedLyrics source={load.data.synced} path={path} />;
+  if (load.data.synced && path) {
+    return (
+      <SyncedLyrics
+        source={load.data.synced}
+        path={path}
+        onSaveOffset={onSaveOffset}
+        savingOffset={busy === "save"}
+        actions={actions}
+      />
+    );
+  }
   if (load.data.plain) {
     return (
       <div className="np-plain">
-        <p className="muted">{t("np.plainNote")}</p>
+        <div className="np-plain__head">
+          <p className="muted">{t("np.plainNote")}</p>
+          {actions}
+        </div>
         <p className="np-plain__text">{load.data.plain}</p>
       </div>
     );
   }
-  return <p className="muted">{t("np.noLyrics")}</p>;
+  return (
+    <div className="np-empty-lyrics">
+      <p className="muted">{t("np.noLyrics")}</p>
+      {actions}
+    </div>
+  );
 }
 
 export function NowPlayingView({ onBack }: { onBack: () => void }) {

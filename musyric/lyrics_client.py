@@ -1,8 +1,10 @@
-import requests
-from typing import Optional
-from dataclasses import dataclass
 import os
 import re
+import urllib.parse
+from dataclasses import dataclass
+from typing import Optional
+
+import requests
 
 USER_AGENT = "Musyric/0.1.0 (https://github.com/ilhamdsofyan/Mu-syr-ic)"
 
@@ -28,16 +30,57 @@ def _from_result(data: dict, duration_s: Optional[int]) -> Optional[LyricsData]:
     return LyricsData(plain_lyrics=plain, synced_lyrics=synced)
 
 
+_EDITION_PAREN_RE = re.compile(
+    r'[\(\[](?:'
+    r'(?:feat|ft)\.?\s+.*?'
+    r'|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+version)?'
+    r'|(?:\d{4}\s+)?remake(?:\s+version)?'
+    r'|acoustic(?:\s+version)?'
+    r'|radio\s+edit'
+    r'|single\s+version'
+    r'|album\s+version'
+    r'|new\s+version'
+    r'|original\s+version'
+    r'|deluxe(?:\s+edition)?'
+    r'|bonus\s+track'
+    r'|official.*?'
+    r'|explicit|clean|mono|stereo'
+    r'|from\s+".*?"'
+    r')[\)\]]',
+    flags=re.IGNORECASE,
+)
+_EDITION_DASH_RE = re.compile(
+    r'\s+-\s+.*?(?:remaster|remake|acoustic|radio\s+edit|single\s+version|album\s+version|bonus\s+track|version).*$',
+    flags=re.IGNORECASE,
+)
+
+
 def clean_track_title(title: str) -> str:
-    """Strip common noise from track titles that may prevent lyrics lookup."""
-    t = re.sub(r'\(feat\..*?\)', '', title, flags=re.IGNORECASE)
-    t = re.sub(r'\[feat\..*?\]', '', t, flags=re.IGNORECASE)
-    t = re.sub(r'\(remaster.*?\)', '', t, flags=re.IGNORECASE)
-    t = re.sub(r'\[remaster.*?\]', '', t, flags=re.IGNORECASE)
-    t = re.sub(r'\(official.*?\)', '', t, flags=re.IGNORECASE)
-    t = re.sub(r'\(from\s+".*?"\)', '', t, flags=re.IGNORECASE)
-    t = re.sub(r'\s+-\s+.*remaster.*', '', t, flags=re.IGNORECASE)
-    return t.strip(' .-_')
+    """Strip common noise and edition tags from track titles that may prevent lyrics lookup."""
+    t = _EDITION_PAREN_RE.sub('', title)
+    t = _EDITION_DASH_RE.sub('', t)
+    return ' '.join(t.split()).strip(' .-_')
+
+
+def _fetch_lyrics_ovh(track_name: str, artist_name: str) -> Optional[str]:
+    """Plain-lyrics fallback via lyrics.ovh when LRCLIB has no match."""
+    artist_q = urllib.parse.quote(artist_name.strip(), safe='')
+    track_q = urllib.parse.quote(track_name.strip(), safe='')
+    if not artist_q or not track_q:
+        return None
+    try:
+        resp = requests.get(
+            f"https://api.lyrics.ovh/v1/{artist_q}/{track_q}",
+            headers={"User-Agent": USER_AGENT},
+            timeout=5,
+        )
+        if resp.status_code == 200:
+            text = resp.json().get("lyrics")
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+    except Exception:
+        pass
+    return None
 
 def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = None, duration_s: Optional[int] = None) -> LyricsData:
     """
@@ -131,5 +174,11 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
                             return found
         except Exception:
             pass
+
+    # 3. Plain-lyrics fallback via lyrics.ovh
+    for t in titles_to_try:
+        plain = _fetch_lyrics_ovh(t, artist_name)
+        if plain:
+            return LyricsData(plain_lyrics=plain)
 
     return LyricsData()
