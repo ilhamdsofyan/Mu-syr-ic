@@ -27,3 +27,5 @@ cover.jpg
 /musyric.bat
 /musyric.sh
 /musyric
+# ...but not the Python package folder of the same name
+!/musyric/

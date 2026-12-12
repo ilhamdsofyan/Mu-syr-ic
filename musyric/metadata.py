@@ -8,6 +8,7 @@ def embed_metadata(
     track: TrackInfo, 
     cover_path: Optional[Path] = None, 
     total_tracks: int = 0,
+    total_discs: int = 1,
     plain_lyrics: Optional[str] = None,
     synced_lyrics: Optional[str] = None
 ) -> bool:
@@ -33,6 +34,7 @@ def embed_metadata(
         
         # Track number is a tuple (track_number, total_tracks)
         audio["trkn"] = [(track.track_number, total_tracks)]
+        audio["disk"] = [(track.disc_number, total_discs)]
         
         # Embed cover art if available
         if cover_path and cover_path.exists():
