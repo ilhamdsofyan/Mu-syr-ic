@@ -19,18 +19,24 @@ import queue
 import sys
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-# Library code and ffmpeg may print to stdout; that would corrupt the protocol stream.
-# Keep a private copy of the real stdout for protocol lines and point fd 1 at stderr.
-# newline="\n": no "\r\n" translation on Windows; the Tauri shell plugin also splits lines on "\r".
-_PROTO = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1, newline="\n")
-os.dup2(2, 1)
-sys.stdout = sys.stderr
+from . import config, db, service
+from .itunes_client import AlbumInfo, get_tracks
 
-from . import config, db, service  # noqa: E402  (imported after the stdout redirect on purpose)
-from .itunes_client import AlbumInfo, get_tracks  # noqa: E402
+_PROTO = sys.stdout
+
+
+def _redirect_stdio() -> None:
+    """Keep a private copy of real stdout for protocol lines and point fd 1 at stderr so
+    library code and ffmpeg cannot corrupt the JSON-lines stream."""
+    global _PROTO
+    # newline="\n": no "\r\n" translation on Windows; the Tauri shell plugin also splits lines on "\r".
+    _PROTO = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1, newline="\n")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
 
 log = logging.getLogger("musyric.sidecar")
 _write_lock = threading.Lock()
@@ -242,6 +248,10 @@ def _cancel(params: Dict[str, Any]) -> Dict[str, Any]:
 
 def _publish_settings() -> Dict[str, Any]:
     data = service.settings_dict()
+    try:
+        Path(data["music_dir"]).mkdir(parents=True, exist_ok=True)
+    except OSError as err:
+        log.warning("could not create music folder %s: %s", data["music_dir"], err)
     _emit({"event": "settings", "data": data})
     return data
 
@@ -266,7 +276,7 @@ METHODS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "download": _download,
     "cancel": _cancel,
     "queue": lambda _p: QUEUE.snapshot(),
-    "history": lambda _p: db.get_all_history(),
+    "history": lambda _p: service.library_albums(),
     "settings": lambda _p: _publish_settings(),
     "set_settings": _set_settings,
     "library_tracks": lambda p: service.library_tracks(_require_int(p, "collection_id")),
@@ -296,6 +306,7 @@ def _handle(line: str) -> None:
 
 
 def main() -> None:
+    _redirect_stdio()
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

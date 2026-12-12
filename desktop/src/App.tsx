@@ -139,6 +139,10 @@ function Shell() {
     };
   }, []);
 
+  useEffect(() => {
+    if (settings?.music_dir) setLibraryRefresh((n) => n + 1);
+  }, [settings?.music_dir]);
+
   const openTab = useCallback((tab: Tab) => {
     setView(tab);
     setLastTab(tab);

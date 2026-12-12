@@ -24,6 +24,7 @@ class StageCallback(Protocol):
 PARTIAL_DIR_NAME = ".musyric-partial"
 UNCERTAIN_MATCH = "Uncertain YouTube match. Listen to check it is the right song."
 LENGTH_MISMATCH = "The audio length differs from the album version, so synced lyrics may be off."
+FILE_IN_USE = "Could not replace the file because it is currently in use. Stop playback and try again."
 
 
 def _audio_seconds(path: Path) -> Optional[float]:
@@ -127,7 +128,11 @@ def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallbac
     if not download_audio(url, partial_path, trim_offtopic=trim_offtopic) or not partial_path.is_file():
         on_stage("failed", "Download failed. YouTube may be asking for sign-in cookies; see the log.")
         return "failed"
-    os.replace(partial_path, file_path)
+    try:
+        os.replace(partial_path, file_path)
+    except OSError:
+        on_stage("failed", FILE_IN_USE)
+        return "failed"
     try:
         partial_dir.rmdir()  # only succeeds when empty; leftover .part files let yt-dlp resume
     except OSError:
@@ -211,12 +216,39 @@ def settings_dict() -> Dict[str, Any]:
     return {"music_dir": str(s.music_dir), "quality": s.quality, "qualities": list(config.QUALITIES)}
 
 
+def _path_in_music_dir(path: Path, root: Optional[Path] = None) -> bool:
+    base = (root or config.get_output_dir()).resolve()
+    try:
+        return path.resolve().is_relative_to(base)
+    except OSError:
+        return False
+
+
+def library_albums() -> List[Dict[str, Any]]:
+    """Downloaded albums that have at least one playable track inside the active music folder."""
+    root = config.get_output_dir().resolve()
+    entries = db.get_all_history()
+    result = []
+    for entry in entries:
+        tracks = [
+            r for r in db.get_album_tracks(entry["collection_id"])
+            if _path_in_music_dir(Path(r["file_path"]), root)
+        ]
+        if not tracks:
+            continue
+        result.append({**entry, "downloaded_tracks": len(tracks)})
+    return result
+
+
 def library_tracks(collection_id: int) -> List[Dict[str, Any]]:
-    """Playable tracks of a downloaded album, with the cover beside them when present."""
+    """Playable tracks of a downloaded album inside the active music folder, with cover when present."""
+    root = config.get_output_dir().resolve()
     rows = db.get_album_tracks(collection_id)
     result = []
     for r in rows:
         path = Path(r["file_path"])
+        if not _path_in_music_dir(path, root):
+            continue
         cover = path.parent / "cover.jpg"
         result.append({
             "disc": r["disc_number"], "track": r["track_number"], "title": r["title"], "path": str(path),

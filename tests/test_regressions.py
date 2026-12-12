@@ -4,6 +4,8 @@ Run: python -m unittest discover -s tests -v
 Every test points the data and music folders at a temporary directory; nothing touches ~/.musyric or ~/Music.
 """
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -413,6 +415,73 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(ran, [first["job_id"], third["job_id"]])
         states = {j["job_id"]: j["state"] for j in q.snapshot()}
         self.assertEqual(states[second["job_id"]], "cancelled")
+
+
+class FirstRunAndLibraryScopeTests(TempDirsTestCase):
+    def test_publish_settings_creates_missing_music_dir(self) -> None:
+        from musyric import sidecar
+        missing_dir = self.music_dir.parent / "FreshMusic"
+        self.assertFalse(missing_dir.exists())
+        with mock.patch.object(config, "DEFAULT_MUSIC_DIR", missing_dir), \
+                mock.patch.object(sidecar, "_emit") as emit:
+            data = sidecar._publish_settings()
+        self.assertTrue(missing_dir.is_dir())
+        self.assertEqual(Path(data["music_dir"]), missing_dir)
+        emit.assert_called_once_with({"event": "settings", "data": data})
+
+    def test_library_filters_tracks_and_albums_to_active_music_dir(self) -> None:
+        from musyric import service
+        folder_a = self.music_dir / "Artist A" / "Album A"
+        folder_a.mkdir(parents=True)
+        track_a = folder_a / "01 - Track A.m4a"
+        track_a.write_bytes(b"a")
+        db.record_download(101, "Artist A", "Album A", 1, "2020", folder_a, 1, "Track A", track_a)
+
+        alt_root = self.music_dir.parent / "MusicB"
+        folder_b = alt_root / "Artist B" / "Album B"
+        folder_b.mkdir(parents=True)
+        track_b = folder_b / "01 - Track B.m4a"
+        track_b.write_bytes(b"b")
+        db.record_download(202, "Artist B", "Album B", 1, "2021", folder_b, 1, "Track B", track_b)
+
+        config.save_settings(music_dir=str(alt_root))
+
+        albums = service.library_albums()
+        self.assertEqual([a["collection_id"] for a in albums], [202])
+        self.assertEqual(service.library_tracks(101), [])
+        self.assertEqual(len(service.library_tracks(202)), 1)
+        # CLI history keeps all albums regardless of the active folder.
+        self.assertEqual({h["collection_id"] for h in db.get_all_history()}, {101, 202})
+
+
+class LockedReplaceTests(TrackRunnerTestCase):
+    def test_locked_file_replace_returns_failed_without_crashing(self) -> None:
+        from musyric import service
+
+        def fake_download(url: str, path: Path, trim_offtopic: bool = False) -> bool:
+            path.write_bytes(b"new audio")
+            return True
+
+        existing = self.audio_file("01 - Hey You.m4a")
+        with mock.patch("musyric.service.os.replace", side_effect=PermissionError("file in use")):
+            outcome, stages = self.run_track(
+                url="https://youtu.be/abc", search_track=mock.Mock(),
+                download_audio=fake_download,
+            )
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(stages[-1], ("failed", service.FILE_IN_USE))
+        self.assertEqual(existing.read_bytes(), b"not really audio")
+
+
+class SidecarImportTests(unittest.TestCase):
+    def test_importing_sidecar_does_not_redirect_stdout(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys, musyric.sidecar; assert sys.stdout is not sys.stderr"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 if __name__ == "__main__":

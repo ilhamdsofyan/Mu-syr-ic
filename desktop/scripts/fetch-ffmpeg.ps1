@@ -1,10 +1,10 @@
 # Downloads the pinned LGPL FFmpeg build (BtbN, linked from ffmpeg.org) and installs ffmpeg.exe as a Tauri
-# external binary. Fails closed when the published file no longer matches the reviewed SHA-256: BtbN's
-# "latest" release is rolling, so a new hash needs a new review before it is accepted here.
+# external binary. Pins an immutable end-of-month BtbN autobuild release rather than the rolling "latest"
+# tag, and fails closed if the SHA-256 ever differs.
 $ErrorActionPreference = "Stop"
-$Url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"
-$Sha256 = "a7ea5d2422bd625cdbc9234bd8c5c84ad57dd7aec064bb07aeeafe6ef05d89ea"  # reviewed 2026-12-11
-$Root = "ffmpeg-n9.1-latest-win64-lgpl-9.1/"
+$Url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip"
+$Sha256 = "b6542fbb6d391bab3c52f77210e2403b3804b90241c3099f8497d8f4ca772536"  # verified 2026-12-12
+$Root = "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1/"
 
 $desktop = Split-Path -Parent $PSScriptRoot
 $triple = (& rustc --print host-tuple).Trim()
@@ -21,8 +21,11 @@ try {
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         New-Item -ItemType Directory -Force (Split-Path $binDest), (Split-Path $licDest) | Out-Null
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($Root + "bin/ffmpeg.exe"), $binDest, $false)
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry($Root + "LICENSE.txt"), $licDest, $false)
+        $binEntry = $archive.GetEntry($Root + "bin/ffmpeg.exe")
+        $licEntry = $archive.GetEntry($Root + "LICENSE.txt")
+        if (-not $binEntry -or -not $licEntry) { throw "Expected FFmpeg archive entries were not found under $Root" }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($binEntry, $binDest, $true)
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($licEntry, $licDest, $true)
     } finally { $archive.Dispose() }
     Write-Host "Installed $binDest"
 } finally {

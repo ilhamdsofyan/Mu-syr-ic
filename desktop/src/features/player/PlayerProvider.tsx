@@ -65,6 +65,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!audio.getAttribute("src")) return;
       setPlaying(false);
       setError(true);
+      dispatch({ type: "pause" });
     };
     audio.addEventListener("timeupdate", onTime);
     audio.addEventListener("durationchange", onTime);
@@ -115,6 +116,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [audio, volume, muted]);
 
   const api = useMemo<PlayerApi>(() => {
+    const resumeOrPlay = () => {
+      dispatch({ type: "play" });
+      if (current && audio.getAttribute("src") && audio.paused) {
+        audio.play().catch(() => setPlaying(false));
+      }
+    };
     const previous = () => {
       if (audio.currentTime > RESTART_THRESHOLD_S || !hasPrevious(state)) {
         audio.currentTime = 0;
@@ -130,7 +137,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       playList: (items, start) => dispatch({ type: "playList", items, start }),
       enqueue: (items) => dispatch({ type: "enqueue", items }),
       playAt: (index) => dispatch({ type: "playAt", index }),
-      toggle: () => dispatch({ type: playing ? "pause" : "play" }),
+      toggle: () => (playing ? dispatch({ type: "pause" }) : resumeOrPlay()),
       stop: () => {
         dispatch({ type: "pause" });
         audio.pause();
@@ -167,7 +174,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       : null;
     session.playbackState = current ? (playing ? "playing" : "paused") : "none";
     const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
-      ["play", () => dispatch({ type: "play" })],
+      ["play", () => {
+        dispatch({ type: "play" });
+        if (current && audio.getAttribute("src") && audio.paused) {
+          audio.play().catch(() => setPlaying(false));
+        }
+      }],
       ["pause", () => dispatch({ type: "pause" })],
       ["stop", api.stop],
       ["nexttrack", api.next],

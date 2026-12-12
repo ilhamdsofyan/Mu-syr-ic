@@ -21,7 +21,7 @@ const toItems = (album: HistoryEntry, tracks: LibraryTrack[]): PlayItem[] =>
 /** Case- and accent-insensitive, so "beyonce" finds "Beyoncé". */
 const fold = (s: string): string => s.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
 
-function AlbumTracks({ album, onBack, onPlayed }: { album: HistoryEntry; onBack: () => void; onPlayed: () => void }) {
+function AlbumTracks({ album, refreshKey, onBack, onPlayed }: { album: HistoryEntry; refreshKey: number; onBack: () => void; onPlayed: () => void }) {
   const { t, engine } = useI18n();
   const player = usePlayer();
   const notify = useToast();
@@ -36,7 +36,7 @@ function AlbumTracks({ album, onBack, onPlayed }: { album: HistoryEntry; onBack:
       .then((data) => !cancelled && setTracks({ state: "ok", data }))
       .catch((err: unknown) => !cancelled && setTracks({ state: "error", message: errorText(err) }));
     return () => { cancelled = true; };
-  }, [album.collection_id]);
+  }, [album.collection_id, refreshKey]);
 
   const list = tracks.state === "ok" ? tracks.data : [];
   const cover = list.find((x) => x.cover)?.cover ?? null;
@@ -109,7 +109,9 @@ export function LibraryView({ refreshKey, onPlayed }: { refreshKey: number; onPl
 
   const load = useCallback(async () => {
     try {
-      setHistory({ state: "ok", data: await request("history", {}, listOf(isHistoryEntry)) });
+      const data = await request("history", {}, listOf(isHistoryEntry));
+      setHistory({ state: "ok", data });
+      setOpen((prev) => (prev && data.some((h) => h.collection_id === prev.collection_id) ? prev : null));
     } catch (err) {
       setHistory({ state: "error", message: errorText(err) });
     }
@@ -124,7 +126,7 @@ export function LibraryView({ refreshKey, onPlayed }: { refreshKey: number; onPl
   }, [all, query]);
 
   if (open) {
-    return <main className="library"><AlbumTracks album={open} onBack={() => setOpen(null)} onPlayed={onPlayed} /></main>;
+    return <main className="library"><AlbumTracks album={open} refreshKey={refreshKey} onBack={() => setOpen(null)} onPlayed={onPlayed} /></main>;
   }
 
   return (
