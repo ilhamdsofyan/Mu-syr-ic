@@ -69,3 +69,22 @@ export function groupUpcomingByAlbum(
 export function groupQueueUpcoming(state: QueueState): UpcomingAlbumGroup[] {
   return groupUpcomingByAlbum(state.queue, state.order.slice(state.pos + 1));
 }
+
+export function listQueueUpcoming(state: QueueState): UpcomingRow[] {
+  const rows: UpcomingRow[] = [];
+  let offset = 0;
+
+  for (const queueIndex of state.order.slice(state.pos + 1)) {
+    const item = state.queue[queueIndex];
+    if (!item) continue;
+    rows.push({
+      queueIndex,
+      position: offset + 1,
+      offset,
+      item,
+    });
+    offset += 1;
+  }
+
+  return rows;
+}

@@ -1,4 +1,4 @@
-//! Desktop window modes (Windows and macOS builds; phones have one fixed window): the floating
+//! Desktop window modes (Windows and macOS builds; phones have one fixed window): the
 //! compact mini player with expandable bottom drawer, opacity, free positioning (no auto-snap),
 //! and custom close.
 
@@ -289,7 +289,7 @@ pub fn mini_enter(
 
     let _ = window.set_min_size(Some(LogicalSize::new(120.0, 8.0)));
     window.set_decorations(false).map_err(|e| e.to_string())?;
-    window.set_always_on_top(true).map_err(|e| e.to_string())?;
+    let _ = window.set_always_on_top(false);
     window.set_resizable(false).map_err(|e| e.to_string())?;
     window.set_size(LogicalSize::new(w, h)).map_err(|e| e.to_string())?;
 

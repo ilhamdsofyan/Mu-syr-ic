@@ -1338,9 +1338,11 @@ kbd {
 .mini__artist { font-size: 12px; line-height: 1.25; color: var(--md-on-surface-variant); }
 
 .mini__volume {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  height: 22px;
   min-width: 0;
 }
 .mini__vol-btn {
@@ -1359,7 +1361,39 @@ kbd {
 .mini__vol-btn:hover { background: var(--state-hover); color: var(--md-on-surface); }
 .mini__vol-btn[aria-pressed="true"] { color: var(--md-tertiary); }
 .mini__vol-btn:focus-visible { outline: 2px solid var(--md-focus-ring); outline-offset: 1px; }
-.mini__volume .ui-slider { flex: 1; max-width: 140px; height: 14px; }
+.mini__vol-slider {
+  display: flex;
+  align-items: center;
+  width: 0;
+  height: 22px;
+  padding: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition: width 160ms ease, padding-left 160ms ease, opacity 140ms ease;
+}
+.mini__vol-slider .ui-slider {
+  width: 132px;
+  flex: none;
+  height: 20px;
+}
+.mini__volume:hover .mini__vol-slider,
+.mini__vol-btn:focus-visible + .mini__vol-slider,
+.mini__vol-slider:active {
+  width: 142px;
+  padding: 0 2px 0 6px;
+  opacity: 1;
+  pointer-events: auto;
+}
+.mini__vol-slider:has(.ui-slider:focus-visible) {
+  width: 142px;
+  padding: 0 2px 0 6px;
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mini__vol-slider { transition: none; }
+}
 
 .mini__seek {
   display: flex;
@@ -1612,6 +1646,26 @@ kbd {
 .mini__queue-title {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini__queue-play--flat {
+  height: auto;
+  min-height: 40px;
+  padding: 5px 6px 5px 12px;
+}
+.mini__queue-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.mini__queue-sub {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--md-on-surface-variant);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

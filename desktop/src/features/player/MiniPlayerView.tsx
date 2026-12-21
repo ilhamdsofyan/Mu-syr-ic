@@ -14,7 +14,7 @@ import { DEFAULT_MINI_ACCENT, extractCoverAccent } from "./coverColor";
 import { LEAD_SECONDS, readSongOffsetMs } from "./lyricsState";
 import { usePlayer, usePlayerTime } from "./PlayerProvider";
 import { upcoming } from "./queue";
-import { groupQueueUpcoming } from "./upcomingGroups";
+import { groupQueueUpcoming, listQueueUpcoming, type UpcomingRow } from "./upcomingGroups";
 import appLogo from "../../../src-tauri/icons/64x64.png";
 
 export const MINI_WIDTH = 376;
@@ -265,8 +265,12 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
   const currentFav = current ? isFavorite(current.path) : false;
   const coverSrc = current?.cover && player.assetsReady ? convertFileSrc(current.cover) : "";
   const waitingCount = upcoming(state).length;
+  const upcomingFlat = useMemo(
+    () => (drawer === "playlist" && state.shuffle ? listQueueUpcoming(state) : []),
+    [drawer, state],
+  );
   const upcomingGroups = useMemo(
-    () => (drawer === "playlist" ? groupQueueUpcoming(state) : []),
+    () => (drawer === "playlist" && !state.shuffle ? groupQueueUpcoming(state) : []),
     [drawer, state],
   );
 
@@ -351,7 +355,7 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
     const target = e.target instanceof Element ? e.target : null;
     if (
       target?.closest(
-        "button, input, a, [role='slider'], .mini__opacity, .mini__drawer-body, .mini__drawer-list, .mini__lyrics-scroll, .mini__plain-scroll",
+        "button, input, a, [role='slider'], .mini__opacity, .mini__volume, .mini__drawer-body, .mini__drawer-list, .mini__lyrics-scroll, .mini__plain-scroll",
       )
     ) {
       return;
@@ -371,6 +375,41 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
     miniRef.current?.style.setProperty("--mini-accent", accent);
   }, [accent]);
   const volumePct = player.muted ? 0 : Math.round(player.volume * 100);
+
+  function renderQueueRow(row: UpcomingRow, showArtist: boolean) {
+    const dur = typeof row.item.duration === "number" && Number.isFinite(row.item.duration) && row.item.duration > 0 ? row.item.duration : null;
+    return (
+      <li key={row.item.uid} className="mini__queue-row">
+        <SurfaceButton
+          className={showArtist ? "mini__queue-play mini__queue-play--flat" : "mini__queue-play"}
+          aria-label={t("queue.playNow", { title: row.item.title })}
+          title={showArtist ? `${row.item.title} — ${row.item.artist}` : undefined}
+          onClick={() => player.playAt(row.queueIndex)}
+        >
+          <span className="mini__queue-no num" aria-hidden="true">{row.position}</span>
+          {showArtist ? (
+            <span className="mini__queue-text">
+              <span className="mini__queue-title">{row.item.title}</span>
+              <span className="mini__queue-sub">{row.item.artist}</span>
+            </span>
+          ) : (
+            <span className="mini__queue-title" title={row.item.title}>{row.item.title}</span>
+          )}
+          {dur !== null && (
+            <span className="mini__queue-dur num">{formatTime(dur)}</span>
+          )}
+        </SurfaceButton>
+        <SurfaceButton
+          className="mini__queue-rm"
+          aria-label={t("queue.remove", { title: row.item.title })}
+          title={t("queue.remove", { title: row.item.title })}
+          onClick={() => player.remove(row.queueIndex)}
+        >
+          <Icon name="close" size={13} />
+        </SurfaceButton>
+      </li>
+    );
+  }
 
   return (
     <section
@@ -472,13 +511,15 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
               >
                 <Icon name={player.muted || player.volume === 0 ? "muted" : "volume"} size={15} />
               </SurfaceButton>
-              <Slider
-                label={t("player.volume")}
-                value={volumePct}
-                max={100}
-                valueText={`${volumePct}%`}
-                onChange={(v) => player.setVolume(v / 100)}
-              />
+              <div className="mini__vol-slider">
+                <Slider
+                  label={t("player.volume")}
+                  value={volumePct}
+                  max={100}
+                  valueText={`${volumePct}%`}
+                  onChange={(v) => player.setVolume(v / 100)}
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -596,8 +637,14 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
 
           <div className="mini__drawer-body">
             {drawer === "playlist" ? (
-              upcomingGroups.length === 0 ? (
+              waitingCount === 0 || (state.shuffle ? upcomingFlat.length === 0 : upcomingGroups.length === 0) ? (
                 <p className="mini__drawer-empty muted">{t("mini.playlistEmpty")}</p>
+              ) : state.shuffle ? (
+                <div className="mini__drawer-list">
+                  <ol className="mini__group-list">
+                    {upcomingFlat.map((row) => renderQueueRow(row, true))}
+                  </ol>
+                </div>
               ) : (
                 <div className="mini__drawer-list">
                   {upcomingGroups.map((group) => (
@@ -607,32 +654,7 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
                         <span className="mini__group-artist muted">{group.artist}</span>
                       </header>
                       <ol className="mini__group-list">
-                        {group.items.map((row) => {
-                          const dur = typeof row.item.duration === "number" && Number.isFinite(row.item.duration) && row.item.duration > 0 ? row.item.duration : null;
-                          return (
-                            <li key={row.item.uid} className="mini__queue-row">
-                              <SurfaceButton
-                                className="mini__queue-play"
-                                aria-label={t("queue.playNow", { title: row.item.title })}
-                                onClick={() => player.playAt(row.queueIndex)}
-                              >
-                                <span className="mini__queue-no num" aria-hidden="true">{row.position}</span>
-                                <span className="mini__queue-title" title={row.item.title}>{row.item.title}</span>
-                                {dur !== null && (
-                                  <span className="mini__queue-dur num">{formatTime(dur)}</span>
-                                )}
-                              </SurfaceButton>
-                              <SurfaceButton
-                                className="mini__queue-rm"
-                                aria-label={t("queue.remove", { title: row.item.title })}
-                                title={t("queue.remove", { title: row.item.title })}
-                                onClick={() => player.remove(row.queueIndex)}
-                              >
-                                <Icon name="close" size={13} />
-                              </SurfaceButton>
-                            </li>
-                          );
-                        })}
+                        {group.items.map((row) => renderQueueRow(row, false))}
                       </ol>
                     </section>
                   ))}
