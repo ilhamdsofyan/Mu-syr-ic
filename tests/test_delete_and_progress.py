@@ -1,7 +1,7 @@
 import tempfile
-import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from musyric import config, db, itunes_client, service, youtube_client
 
@@ -89,24 +89,33 @@ class DeleteAndProgressTests(unittest.TestCase):
 
     def test_progress_hook_handles_known_unknown_and_finished(self) -> None:
         emitted = []
+        now = [100.0]
         hook = youtube_client._build_progress_hook(emitted.append, min_interval_s=0.05)
 
-        # Known total bytes
-        hook({"status": "downloading", "downloaded_bytes": 512_000, "total_bytes": 1_024_000, "speed": 256_000.0, "eta": 2.0})
-        self.assertEqual(len(emitted), 1)
-        self.assertEqual(emitted[0]["percent"], 50.0)
-        self.assertEqual(emitted[0]["speed_bps"], 256_000.0)
+        with mock.patch.object(youtube_client.time, "monotonic", side_effect=lambda: now[0]):
+            # Known total bytes
+            hook({"status": "downloading", "downloaded_bytes": 512_000, "total_bytes": 1_024_000, "speed": 256_000.0, "eta": 2.0})
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0]["percent"], 50.0)
+            self.assertEqual(emitted[0]["speed_bps"], 256_000.0)
 
-        # Unknown total bytes (HLS / fragmented stream) must emit None percent (never crash or NaN)
-        time.sleep(0.06)
-        hook({"status": "downloading", "downloaded_bytes": 700_000, "total_bytes": None, "speed": 100_000.0, "eta": None})
-        self.assertEqual(len(emitted), 2)
-        self.assertIsNone(emitted[1]["percent"])
+            # Within throttle window and no percent jump: must be throttled
+            now[0] = 100.02
+            hook({"status": "downloading", "downloaded_bytes": 600_000, "total_bytes": None, "speed": 120_000.0, "eta": None})
+            self.assertEqual(len(emitted), 1)
 
-        # Finished always emits 100% regardless of throttle window
-        hook({"status": "finished", "downloaded_bytes": 1_024_000, "total_bytes": 1_024_000})
-        self.assertEqual(emitted[-1]["percent"], 100.0)
-        self.assertEqual(emitted[-1]["eta_seconds"], 0.0)
+            # Unknown total bytes (HLS / fragmented stream) after throttle window must emit None percent (never crash or NaN)
+            now[0] = 100.06
+            hook({"status": "downloading", "downloaded_bytes": 700_000, "total_bytes": None, "speed": 100_000.0, "eta": None})
+            self.assertEqual(len(emitted), 2)
+            self.assertIsNone(emitted[1]["percent"])
+
+            # Finished always emits 100% regardless of throttle window
+            now[0] = 100.061
+            hook({"status": "finished", "downloaded_bytes": 1_024_000, "total_bytes": 1_024_000})
+            self.assertEqual(len(emitted), 3)
+            self.assertEqual(emitted[-1]["percent"], 100.0)
+            self.assertEqual(emitted[-1]["eta_seconds"], 0.0)
 
     def test_progress_hook_swallows_listener_errors(self) -> None:
         def broken(_payload):
