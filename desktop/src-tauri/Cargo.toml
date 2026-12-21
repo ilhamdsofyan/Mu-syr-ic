@@ -1,6 +1,6 @@
 [package]
 name = "musyric-desktop"
-version = "0.1.7"
+version = "0.1.8"
 description = "Mu(syr)ic desktop shell"
 authors = ["you"]
 edition = "2024"
