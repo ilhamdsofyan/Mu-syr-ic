@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlayItem, QueueState } from "../src/features/player/queue.ts";
-import { groupQueueUpcoming, groupUpcomingByAlbum, listQueueUpcoming } from "../src/features/player/upcomingGroups.ts";
+import { groupQueueOrder, groupQueueUpcoming, groupUpcomingByAlbum, listQueueOrder } from "../src/features/player/upcomingGroups.ts";
 
 function makeItem(id: number, album: string, artist: string, title = `Song ${id}`, duration?: number | null): PlayItem {
   return {
@@ -99,28 +99,57 @@ test("groupQueueUpcoming respects current pos and shuffled order", () => {
   assert.deepEqual(groups[1].items.map((r) => [r.queueIndex, r.position]), [[3, 2], [1, 3]]);
 });
 
-test("listQueueUpcoming preserves shuffled play order without grouping and skips invalid indices", () => {
+test("groupQueueOrder marks only the row at state.pos as current even with duplicate titles", () => {
+  const state: QueueState = {
+    queue: [
+      makeItem(0, "Sugali", "Iwan Fals", "Maaf Cintaku"),
+      makeItem(1, "Sugali", "Iwan Fals", "Rindu Tebal"),
+      makeItem(2, "Tembang Cinta", "Iwan Fals", "Maaf Cintaku"),
+    ],
+    order: [0, 1, 2],
+    pos: 0,
+    loop: "off",
+    shuffle: false,
+    wantPlay: true,
+    loadToken: 1,
+  };
+
+  const groups = groupQueueOrder(state);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].album, "Sugali");
+  assert.deepEqual(
+    groups[0].items.map((r) => [r.queueIndex, r.position, Boolean(r.isCurrent)]),
+    [[0, 1, true], [1, 2, false]],
+  );
+  assert.equal(groups[1].album, "Tembang Cinta");
+  assert.deepEqual(
+    groups[1].items.map((r) => [r.queueIndex, r.position, Boolean(r.isCurrent)]),
+    [[2, 3, false]],
+  );
+});
+
+test("listQueueOrder returns all tracks around state.pos and marks only state.pos as current", () => {
   const state: QueueState = {
     queue: [
       makeItem(0, "Alpha", "Artist 1", "Song A"),
       makeItem(1, "Beta", "Artist 2", "Song B"),
       makeItem(2, "Alpha", "Artist 1", "Song C"),
     ],
-    order: [0, 1, 99, -1, 2, 0],
-    pos: 0,
+    order: [2, 99, 0, -1, 1],
+    pos: 2,
     loop: "off",
     shuffle: true,
     wantPlay: true,
     loadToken: 1,
   };
 
-  const rows = listQueueUpcoming(state);
+  const rows = listQueueOrder(state);
   assert.deepEqual(
-    rows.map((r) => [r.queueIndex, r.position, r.offset, r.item.title]),
+    rows.map((r) => [r.queueIndex, r.position, r.offset, Boolean(r.isCurrent), r.item.title]),
     [
-      [1, 1, 0, "Song B"],
-      [2, 2, 1, "Song C"],
-      [0, 3, 2, "Song A"],
+      [2, 1, 0, false, "Song C"],
+      [0, 2, 1, true, "Song A"],
+      [1, 3, 2, false, "Song B"],
     ],
   );
 });

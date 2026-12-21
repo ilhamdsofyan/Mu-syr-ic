@@ -1619,6 +1619,32 @@ kbd {
 .mini__queue-row:hover {
   background: var(--state-hover);
 }
+.mini__queue-row[data-playing="true"] {
+  background: rgb(0 229 255 / 0.12);
+  background: color-mix(in srgb, var(--md-tertiary) 12%, transparent);
+}
+.mini__queue-row[data-playing="true"]:hover {
+  background: rgb(0 229 255 / 0.18);
+  background: color-mix(in srgb, var(--md-tertiary) 18%, transparent);
+}
+.mini__queue-row[data-playing="true"] .mini__queue-no,
+.mini__queue-row[data-playing="true"] .mini__queue-title,
+.mini__queue-row[data-playing="true"] .mini__queue-dur {
+  color: var(--md-tertiary);
+}
+.mini__queue-row[data-playing="true"] .mini__queue-title {
+  font-weight: 700;
+}
+.mini__queue-row[data-playing="true"] .mini__queue-sub {
+  color: var(--md-tertiary);
+  color: color-mix(in srgb, var(--md-tertiary) 78%, var(--md-on-surface-variant));
+}
+.mini__queue-no .eq {
+  height: 11px;
+}
+.mini__queue-no .eq span {
+  width: 2px;
+}
 .mini__queue-play {
   flex: 1;
   min-width: 0;
@@ -1639,6 +1665,9 @@ kbd {
 .mini__queue-no {
   width: 20px;
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
   font-size: 11px;
   color: var(--md-on-surface-variant);
   text-align: right;

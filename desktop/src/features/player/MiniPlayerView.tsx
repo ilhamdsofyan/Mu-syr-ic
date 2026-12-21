@@ -13,8 +13,7 @@ import { isLyrics } from "../../lib/types";
 import { DEFAULT_MINI_ACCENT, extractCoverAccent } from "./coverColor";
 import { LEAD_SECONDS, readSongOffsetMs } from "./lyricsState";
 import { usePlayer, usePlayerTime } from "./PlayerProvider";
-import { upcoming } from "./queue";
-import { groupQueueUpcoming, listQueueUpcoming, type UpcomingRow } from "./upcomingGroups";
+import { groupQueueOrder, listQueueOrder, type UpcomingRow } from "./upcomingGroups";
 import appLogo from "../../../src-tauri/icons/64x64.png";
 
 export const MINI_WIDTH = 376;
@@ -264,15 +263,33 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
   const path = current?.path;
   const currentFav = current ? isFavorite(current.path) : false;
   const coverSrc = current?.cover && player.assetsReady ? convertFileSrc(current.cover) : "";
-  const waitingCount = upcoming(state).length;
-  const upcomingFlat = useMemo(
-    () => (drawer === "playlist" && state.shuffle ? listQueueUpcoming(state) : []),
+  const playlistCount = state.order.length;
+  const playlistFlat = useMemo(
+    () => (drawer === "playlist" && state.shuffle ? listQueueOrder(state) : []),
     [drawer, state],
   );
-  const upcomingGroups = useMemo(
-    () => (drawer === "playlist" && !state.shuffle ? groupQueueUpcoming(state) : []),
+  const playlistGroups = useMemo(
+    () => (drawer === "playlist" && !state.shuffle ? groupQueueOrder(state) : []),
     [drawer, state],
   );
+  const playlistListRef = useRef<HTMLDivElement>(null);
+  const prevDrawerRef = useRef<MiniDrawer>(drawer);
+
+  useEffect(() => {
+    const wasPlaylist = prevDrawerRef.current === "playlist";
+    prevDrawerRef.current = drawer;
+    if (drawer !== "playlist") return;
+    const list = playlistListRef.current;
+    const el = list?.querySelector<HTMLElement>('[data-playing="true"]');
+    if (!list || !el) return;
+    const listRect = list.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const target = list.scrollTop + (elRect.top - listRect.top) - (list.clientHeight - elRect.height) / 2;
+    list.scrollTo({
+      top: Math.max(0, target),
+      behavior: !wasPlaylist || reducedMotion() ? "auto" : "smooth",
+    });
+  }, [drawer, state.pos, state.shuffle]);
 
   useEffect(() => {
     setCoverError(false);
@@ -377,16 +394,26 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
   const volumePct = player.muted ? 0 : Math.round(player.volume * 100);
 
   function renderQueueRow(row: UpcomingRow, showArtist: boolean) {
+    const isPlayingRow = Boolean(row.isCurrent);
     const dur = typeof row.item.duration === "number" && Number.isFinite(row.item.duration) && row.item.duration > 0 ? row.item.duration : null;
     return (
-      <li key={row.item.uid} className="mini__queue-row">
+      <li
+        key={row.item.uid}
+        className="mini__queue-row"
+        data-playing={isPlayingRow || undefined}
+        aria-current={isPlayingRow ? "true" : undefined}
+      >
         <SurfaceButton
           className={showArtist ? "mini__queue-play mini__queue-play--flat" : "mini__queue-play"}
           aria-label={t("queue.playNow", { title: row.item.title })}
           title={showArtist ? `${row.item.title} — ${row.item.artist}` : undefined}
           onClick={() => player.playAt(row.queueIndex)}
         >
-          <span className="mini__queue-no num" aria-hidden="true">{row.position}</span>
+          <span className="mini__queue-no num" aria-hidden={!isPlayingRow || !playing}>
+            {isPlayingRow && playing
+              ? <span className="eq" role="img" aria-label={t("lib.playing")}><span /><span /><span /></span>
+              : row.position}
+          </span>
           {showArtist ? (
             <span className="mini__queue-text">
               <span className="mini__queue-title">{row.item.title}</span>
@@ -619,9 +646,9 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
           <div className="mini__drawer-head">
             <span className="mini__drawer-title">
               <span className="eyebrow">{drawer === "playlist" ? t("mini.playlist") : t("mini.lyrics")}</span>
-              {drawer === "playlist" && waitingCount > 0 && (
+              {drawer === "playlist" && playlistCount > 0 && (
                 <span className="mini__drawer-count num">
-                  {t(state.shuffle ? "queue.shuffled" : "queue.count", { n: waitingCount })}
+                  {t(state.shuffle ? "queue.shuffled" : "queue.count", { n: playlistCount })}
                 </span>
               )}
             </span>
@@ -637,17 +664,17 @@ export function MiniPlayerView({ onExpand, onClose, backRef }: Props) {
 
           <div className="mini__drawer-body">
             {drawer === "playlist" ? (
-              waitingCount === 0 || (state.shuffle ? upcomingFlat.length === 0 : upcomingGroups.length === 0) ? (
+              playlistCount === 0 || (state.shuffle ? playlistFlat.length === 0 : playlistGroups.length === 0) ? (
                 <p className="mini__drawer-empty muted">{t("mini.playlistEmpty")}</p>
               ) : state.shuffle ? (
-                <div className="mini__drawer-list">
+                <div ref={playlistListRef} className="mini__drawer-list">
                   <ol className="mini__group-list">
-                    {upcomingFlat.map((row) => renderQueueRow(row, true))}
+                    {playlistFlat.map((row) => renderQueueRow(row, true))}
                   </ol>
                 </div>
               ) : (
-                <div className="mini__drawer-list">
-                  {upcomingGroups.map((group) => (
+                <div ref={playlistListRef} className="mini__drawer-list">
+                  {playlistGroups.map((group) => (
                     <section key={group.key} className="mini__group" aria-label={`${group.album} — ${group.artist}`}>
                       <header className="mini__group-head" title={`${group.album} · ${group.artist}`}>
                         <span className="mini__group-album">{group.album}</span>
