@@ -967,8 +967,10 @@ pub struct UpdateProgressPayload {
     eta_seconds: Option<f64>,
 }
 
-const GITHUB_ANDROID_MANIFEST_URL: &str =
-    "https://github.com/RidhuanDEV/Mu-syr-ic/releases/latest/download/android-manifest.json";
+const DEFAULT_ANDROID_MANIFEST_URL: &str =
+    "https://github.com/ilhamdsofyan/Mu-syr-ic/releases/latest/download/android-manifest.json";
+const DEFAULT_ANDROID_RELEASE_BASE: &str =
+    "https://github.com/ilhamdsofyan/Mu-syr-ic/releases/tag";
 
 fn is_allowed_update_download_url(raw: &str, saved_server: Option<&str>) -> bool {
     let Ok(url) = Url::parse(raw) else {
@@ -1057,9 +1059,12 @@ pub async fn remote_check_update(
 
     // Fallback for Android when the user's server is offline or does not expose /api/updates/check yet.
     if platform.eq_ignore_ascii_case("android") {
+        let manifest_url = option_env!("MUSYRIC_ANDROID_MANIFEST_URL")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ANDROID_MANIFEST_URL);
         let resp = remote
             .client
-            .get(GITHUB_ANDROID_MANIFEST_URL)
+            .get(manifest_url)
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -1081,12 +1086,18 @@ pub async fn remote_check_update(
             Some(cur) if cur > 0 && latest_code > 0 => latest_code > cur,
             _ => latest_ver != current_version,
         };
+        let release_url = manifest
+            .get("release_url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("https://github.com/"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{DEFAULT_ANDROID_RELEASE_BASE}/v{latest_ver}"));
         return Ok(serde_json::json!({
             "current_version": current_version,
             "latest_version": latest_ver,
             "latest_version_code": latest_code,
             "has_update": has_update,
-            "release_url": format!("https://github.com/RidhuanDEV/Mu-syr-ic/releases/tag/android-{latest_ver}"),
+            "release_url": release_url,
             "download_url": manifest.get("apk_url").cloned().unwrap_or(Value::Null),
             "sha256": manifest.get("sha256").cloned().unwrap_or(Value::Null),
             "size_bytes": manifest.get("size_bytes").cloned().unwrap_or(Value::Null),
@@ -1407,7 +1418,7 @@ mod tests {
     #[test]
     fn update_download_url_allowlist() {
         assert!(is_allowed_update_download_url(
-            "https://github.com/RidhuanDEV/Mu-syr-ic/releases/download/android-0.2.24/Musyric-android.apk",
+            "https://github.com/ilhamdsofyan/Mu-syr-ic/releases/download/v0.1.8/Musyric-android.apk",
             None
         ));
         assert!(is_allowed_update_download_url(
@@ -1419,7 +1430,7 @@ mod tests {
             Some("https://music.example.com")
         ));
         for bad in [
-            "http://github.com/RidhuanDEV/Mu-syr-ic/releases/download/a/b.apk",
+            "http://github.com/ilhamdsofyan/Mu-syr-ic/releases/download/a/b.apk",
             "https://evil.example.com/Musyric-android.apk",
             "file:///tmp/evil.apk",
         ] {
