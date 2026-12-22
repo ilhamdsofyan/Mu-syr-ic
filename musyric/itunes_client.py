@@ -1,7 +1,33 @@
 import os
 import time
-import requests
 from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional, List
+
+
+def _get_requests() -> Any:
+    mod = globals().get("requests")
+    if mod is None:
+        import requests as _requests
+        globals()["requests"] = _requests
+        return _requests
+    return mod
+
+
+def _get_fuzz() -> Any:
+    mod = globals().get("fuzz")
+    if mod is None:
+        from thefuzz import fuzz as _fuzz
+        globals()["fuzz"] = _fuzz
+        return _fuzz
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        return _get_requests()
+    if name == "fuzz":
+        return _get_fuzz()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, Optional, List
@@ -123,20 +149,21 @@ def _itunes_get(url: str, params: dict) -> Optional[dict]:
 def _itunes_fetch(url: str, params: dict) -> Optional[dict]:
     """Performs an iTunes API GET request. A failed connection to a resolved address is retried a few
     times; DNS failures (offline), rate limits, server errors and slow answers fail fast."""
+    req = _get_requests()
     response = None
     for attempt in range(ITUNES_CONNECT_ATTEMPTS):
         try:
-            response = requests.get(url, params=params, timeout=ITUNES_TIMEOUT)
+            response = req.get(url, params=params, timeout=ITUNES_TIMEOUT)
             break
-        except (requests.ConnectionError, requests.ConnectTimeout) as err:
+        except (req.ConnectionError, req.ConnectTimeout) as err:
             if attempt + 1 < ITUNES_CONNECT_ATTEMPTS and not _is_dns_failure(err):
                 time.sleep(ITUNES_RETRY_DELAYS[min(attempt, len(ITUNES_RETRY_DELAYS) - 1)])
                 continue
-            message = ITUNES_TIMEOUT_ERROR if isinstance(err, requests.Timeout) else ITUNES_NETWORK_ERROR
+            message = ITUNES_TIMEOUT_ERROR if isinstance(err, req.Timeout) else ITUNES_NETWORK_ERROR
             raise ItunesError(message) from err
-        except requests.Timeout as err:
+        except req.Timeout as err:
             raise ItunesError(ITUNES_TIMEOUT_ERROR) from err
-        except requests.RequestException as err:
+        except req.RequestException as err:
             raise ItunesError(ITUNES_NETWORK_ERROR) from err
     if response is None:
         raise ItunesError(ITUNES_NETWORK_ERROR)
@@ -177,8 +204,6 @@ class SongSearchHit:
     duration_ms: int
     preview_url: str = ""
 
-from thefuzz import fuzz
-
 def get_artist_albums(artist: str) -> List[AlbumInfo]:
     """Fetches all albums by an artist from iTunes with storefront fallbacks (ID, US, default)."""
     url = "https://itunes.apple.com/search"
@@ -201,12 +226,13 @@ def get_artist_albums(artist: str) -> List[AlbumInfo]:
             continue
 
         # Find best matching artists using fuzzy ratio
+        fuzz_mod = _get_fuzz()
         best_artists = []
         clean_artist = artist.lower().strip('. ')
         for a in results:
             aname = a.get("artistName", "").lower()
             clean_aname = aname.strip('. ')
-            ratio = max(fuzz.ratio(artist.lower(), aname), fuzz.ratio(clean_artist, clean_aname))
+            ratio = max(fuzz_mod.ratio(artist.lower(), aname), fuzz_mod.ratio(clean_artist, clean_aname))
             if ratio >= 80:
                 best_artists.append((ratio, a.get("artistId")))
 
@@ -339,7 +365,7 @@ def search_album(artist: str, album: str) -> Optional[AlbumInfo]:
             params["country"] = country
             
         try:
-            response = requests.get(url, params=params, timeout=10)
+            response = _get_requests().get(url, params=params, timeout=10)
             if response.status_code == 200:
                 data = response.json()
                 if data.get("resultCount", 0) > 0:
@@ -359,7 +385,7 @@ def search_album(artist: str, album: str) -> Optional[AlbumInfo]:
     
     for alb in all_albums:
         title = alb.album
-        ratio = fuzz.token_set_ratio(album.lower(), title.lower())
+        ratio = _get_fuzz().token_set_ratio(album.lower(), title.lower())
         if ratio > highest_ratio:
             highest_ratio = ratio
             best_match = alb
@@ -448,8 +474,9 @@ def download_cover_art(url: str, output_path: Path) -> bool:
     # Write to a side file and rename at the end: a cut-off download must not leave a broken
     # cover.jpg behind, because the caller skips the download whenever cover.jpg exists.
     part_path = output_path.with_name(output_path.name + ".part")
+    req = _get_requests()
     try:
-        with requests.get(url, stream=True, timeout=(10, 30), allow_redirects=False) as response:
+        with req.get(url, stream=True, timeout=(10, 30), allow_redirects=False) as response:
             response.raise_for_status()
             written = 0
             with open(part_path, 'wb') as f:
@@ -460,6 +487,6 @@ def download_cover_art(url: str, output_path: Path) -> bool:
                     f.write(chunk)
         os.replace(part_path, output_path)
         return True
-    except (requests.RequestException, OSError):
+    except (req.RequestException, OSError):
         part_path.unlink(missing_ok=True)
         return False

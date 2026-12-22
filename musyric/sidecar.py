@@ -12,6 +12,7 @@ Methods: ping, albums(artist), tracks(album), download(album, keys, urls?), canc
 queue, history, settings, set_settings(music_dir?, quality?), library_tracks(collection_id), lyrics(path).
 No network port is opened, so nothing else on the machine can drive the downloader.
 """
+import gc
 import json
 import logging
 import os
@@ -231,6 +232,7 @@ def _run_job(job: Job) -> None:
         summary["error"] = str(err)
     finally:
         _emit({"event": "download_finished", "data": summary})
+        gc.collect()
 
 
 QUEUE = DownloadQueue()
@@ -337,8 +339,10 @@ def _handle(line: str) -> None:
 
 def main() -> None:
     _redirect_stdio()
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
+    if sys.stdin is not None and hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     db.init_db()
     _publish_settings()  # before "ready", so the shell allows the music folder before the UI plays anything

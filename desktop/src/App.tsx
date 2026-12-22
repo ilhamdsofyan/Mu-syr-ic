@@ -98,6 +98,8 @@ function Shell() {
   const [view, setView] = useState<View>(() => (SERVER_MODE && isOfflineMode() ? "library" : "search"));
   const [lastTab, setLastTab] = useState<Tab>(() => (SERVER_MODE && isOfflineMode() ? "library" : "search"));
   const [libraryVisited, setLibraryVisited] = useState<boolean>(() => SERVER_MODE && isOfflineMode());
+  const [libraryQuery, setLibraryQuery] = useState("");
+  const [libraryOpenAlbumId, setLibraryOpenAlbumId] = useState<number | null>(null);
   const [jobs, setJobs] = useState<QueueJob[]>([]);
   const [progress, setProgress] = useState<ReadonlyMap<string, TrackProgress>>(new Map());
   const [activeTracks, setActiveTracks] = useState<ReadonlyMap<number, ActiveTrackSnapshot>>(new Map());
@@ -334,6 +336,27 @@ function Shell() {
     () => new Set(jobs.filter((j) => j.state === "queued" || j.state === "running").map((j) => j.collection_id)),
     [jobs],
   );
+  // Prune per-track progress and album caches when jobs rotate out of the queue snapshot.
+  useEffect(() => {
+    const knownJobIds = new Set(jobs.map((j) => j.job_id));
+    for (const id of jobAlbumsRef.current.keys()) {
+      if (!knownJobIds.has(id)) jobAlbumsRef.current.delete(id);
+    }
+    const knownCids = new Set(jobs.map((j) => j.collection_id));
+    setProgress((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map(prev);
+      for (const k of next.keys()) {
+        const cid = Number(k.split(":", 1)[0]);
+        if (!knownCids.has(cid)) {
+          next.delete(k);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [jobs]);
   const handleLibraryChanged = useCallback((info?: Omit<DeletedLibrarySignal, "version">) => {
     setLibraryRefresh((n) => n + 1);
     setDeletedSignal((prev) => ({ version: prev.version + 1, ...info }));
@@ -390,9 +413,10 @@ function Shell() {
     if (step < 3) openTab("search");
   }, [openTab]);
 
-  return (
-    <>
-      <div className="app" data-view={view} data-offline={offline || undefined} hidden={miniMode}>
+  return miniMode ? (
+    <MiniPlayerView onExpand={exitMiniMode} onClose={closeApp} backRef={miniBackRef} />
+  ) : (
+      <div className="app" data-view={view} data-offline={offline || undefined}>
         <header className="topbar">
           <h1 className="brand">Mu(syr)ic</h1>
           <nav className="tabs" aria-label={t("nav.sections")}>
@@ -423,12 +447,16 @@ function Shell() {
                   lastSummary={lastSummary} deletedSignal={deletedSignal} onAlbumQueued={rememberJobAlbum} backRef={searchBackRef} />
               </div>
             )}
-            {libraryVisited && (
-              <div className="content__view" hidden={view !== "library"}>
+            {libraryVisited && view === "library" && (
+              <div className="content__view">
                 <LibraryView
                   refreshKey={libraryRefresh}
                   offline={offline}
                   activeAlbumIds={activeCollectionIds}
+                  initialQuery={libraryQuery}
+                  onQueryChange={setLibraryQuery}
+                  initialOpenAlbumId={libraryOpenAlbumId}
+                  onOpenAlbumChange={setLibraryOpenAlbumId}
                   onLibraryChanged={handleLibraryChanged}
                   onStorageMeasured={setStorageUsage}
                   onPlayed={() => setView("nowplaying")}
@@ -474,7 +502,5 @@ function Shell() {
 
         {touring && !offline && <Walkthrough engineReady={ready} onDone={() => setTouring(false)} onStepChange={onTourStep} />}
       </div>
-      {miniMode && <MiniPlayerView onExpand={exitMiniMode} onClose={closeApp} backRef={miniBackRef} />}
-    </>
   );
 }

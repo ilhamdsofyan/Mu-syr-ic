@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { ActionMenu, type ActionMenuAnchor, type ActionMenuItem } from "../../components/ui/ActionMenu";
@@ -8,6 +8,7 @@ import { Icon } from "../../components/ui/Icon";
 import { IconButton } from "../../components/ui/IconButton";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { TextField } from "../../components/ui/TextField";
+import { ThumbImage } from "../../components/ui/ThumbImage";
 import { useToast } from "../../components/ui/Toast";
 import { formatBytes } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
@@ -214,6 +215,10 @@ export function LibraryView({
   activeAlbumIds,
   backRef,
   offline = false,
+  initialQuery = "",
+  onQueryChange,
+  initialOpenAlbumId = null,
+  onOpenAlbumChange,
 }: {
   refreshKey: number;
   onPlayed: () => void;
@@ -222,6 +227,10 @@ export function LibraryView({
   activeAlbumIds?: ReadonlySet<number>;
   backRef?: { current: (() => boolean) | null };
   offline?: boolean;
+  initialQuery?: string;
+  onQueryChange?: (q: string) => void;
+  initialOpenAlbumId?: number | null;
+  onOpenAlbumChange?: (id: number | null) => void;
 }) {
   const { t, engine } = useI18n();
   const player = usePlayer();
@@ -241,13 +250,26 @@ export function LibraryView({
   };
   const [history, setHistory] = useState<Load<HistoryEntry[]>>({ state: "loading" });
   const [songs, setSongs] = useState<Load<LibrarySong[]>>({ state: "loading" });
-  const [open, setOpen] = useState<HistoryEntry | null>(null);
+  const initialOpenAlbumIdRef = useRef(initialOpenAlbumId);
+  const [open, setOpenState] = useState<HistoryEntry | null>(null);
+  const setOpen = useCallback((next: HistoryEntry | null | ((prev: HistoryEntry | null) => HistoryEntry | null)) => {
+    setOpenState((prev) => {
+      const value = typeof next === "function" ? next(prev) : next;
+      initialOpenAlbumIdRef.current = value ? value.collection_id : null;
+      onOpenAlbumChange?.(value ? value.collection_id : null);
+      return value;
+    });
+  }, [onOpenAlbumChange]);
   const [openPlaylistId, setOpenPlaylistId] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [playlistNameError, setPlaylistNameError] = useState<string | null>(null);
   const [deletePlaylistTarget, setDeletePlaylistTarget] = useState<LocalPlaylist | null>(null);
   const [pickerTrack, setPickerTrack] = useState<{ path: string; title: string } | null>(null);
-  const [query, setQuery] = useState("");
+  const [query, setQueryState] = useState(initialQuery);
+  const setQuery = useCallback((next: string) => {
+    setQueryState(next);
+    onQueryChange?.(next);
+  }, [onQueryChange]);
   const [localRefresh, setLocalRefresh] = useState(0);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<DeleteRequest | null>(null);
@@ -287,7 +309,13 @@ export function LibraryView({
       const snap = await request("library_snapshot", {}, isLibrarySnapshot);
       setHistory({ state: "ok", data: snap.albums });
       setSongs({ state: "ok", data: snap.songs });
-      setOpen((prev) => (prev && snap.albums.some((h) => h.collection_id === prev.collection_id) ? prev : null));
+      setOpen((prev) => {
+        if (prev && snap.albums.some((h) => h.collection_id === prev.collection_id)) return prev;
+        if (!prev && initialOpenAlbumIdRef.current !== null) {
+          return snap.albums.find((h) => h.collection_id === initialOpenAlbumIdRef.current) ?? null;
+        }
+        return null;
+      });
       const totalBytes = snap.songs.reduce((acc, s) => acc + (s.size_bytes ?? 0), 0);
       onStorageMeasured?.({ bytes: totalBytes, songs: snap.songs.length });
     } catch (err) {
@@ -295,7 +323,7 @@ export function LibraryView({
       setHistory({ state: "error", message });
       setSongs({ state: "error", message });
     }
-  }, [onStorageMeasured]);
+  }, [onStorageMeasured, setOpen]);
 
   useEffect(() => { void load(); }, [load, refreshKey]);
 
@@ -857,7 +885,7 @@ export function LibraryView({
                   >
                     <Button variant="row" onClick={() => { setMenu(null); setOpen(h); }}>
                       {thumbCover ? (
-                        <img className="lib-album-thumb" src={convertFileSrc(thumbCover)} alt="" width={48} height={48} loading="lazy" />
+                        <ThumbImage className="lib-album-thumb" src={convertFileSrc(thumbCover)} alt="" width={48} height={48} />
                       ) : (
                         <span className="lib-album-thumb lib-song__cover--empty" aria-hidden="true"><Icon name="note" size={20} /></span>
                       )}
@@ -915,7 +943,7 @@ export function LibraryView({
                       onContextMenu={(e) => openContextMenu(e, groupKey, groupLabel, getGroupItems())}
                     >
                       {head.cover ? (
-                        <img className="lib-group__cover" src={convertFileSrc(head.cover)} alt="" width={44} height={44} loading="lazy" />
+                        <ThumbImage className="lib-group__cover" src={convertFileSrc(head.cover)} alt="" width={44} height={44} />
                       ) : (
                         <span className="lib-group__cover lib-song__cover--empty" aria-hidden="true"><Icon name="note" size={18} /></span>
                       )}

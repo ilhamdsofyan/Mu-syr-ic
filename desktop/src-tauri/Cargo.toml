@@ -46,6 +46,8 @@ tokio = { version = "1", features = ["fs", "io-util", "sync", "time"] }
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com-sys = "0.39"
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [features]

@@ -2312,6 +2312,8 @@ dependencies = [
  "tauri-plugin-shell",
  "tauri-plugin-updater",
  "tokio",
+ "webview2-com-sys",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

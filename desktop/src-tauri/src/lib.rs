@@ -13,6 +13,8 @@ mod remote;
 mod sidecar;
 #[cfg(all(target_os = "windows", not(feature = "server-mode")))]
 mod updater;
+#[cfg(target_os = "windows")]
+mod webview_mem;
 #[cfg(desktop)]
 mod window;
 
@@ -28,6 +30,13 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(window::WindowModeState::default());
+
+    #[cfg(target_os = "windows")]
+    let builder = builder
+        .manage(webview_mem::WebviewMemoryState::default())
+        .on_window_event(|window, event| {
+            webview_mem::handle_window_event(window, event);
+        });
 
     #[cfg(all(desktop, not(feature = "server-mode")))]
     let builder = {

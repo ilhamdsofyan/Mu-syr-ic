@@ -310,6 +310,8 @@ pub fn mini_enter(
         let _ = window.set_position(p);
     }
     apply_window_opacity(&window, op);
+    #[cfg(target_os = "windows")]
+    crate::webview_mem::on_mini_mode_changed(&window, true);
     Ok(())
 }
 
@@ -415,6 +417,8 @@ pub fn mini_exit(
             let _ = window.set_position(clamped);
         }
     }
+    #[cfg(target_os = "windows")]
+    crate::webview_mem::on_mini_mode_changed(&window, false);
     Ok(mini_pos.map(|p| (p.x, p.y)))
 }
 

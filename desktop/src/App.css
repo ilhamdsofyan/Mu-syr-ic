@@ -512,6 +512,9 @@ kbd {
 .lib-track[data-playing] .lib-track__title { font-weight: 650; }
 .lib-song__cover { flex: none; width: 36px; height: 36px; border-radius: 6px; object-fit: cover; background: var(--md-surface-container-high); }
 .lib-song__cover--empty { display: grid; place-items: center; color: var(--md-on-surface-variant); }
+.lib-thumb-placeholder { display: block; flex: none; border-radius: 6px; background: var(--md-surface-container-high); }
+.lib-album-row { content-visibility: auto; contain-intrinsic-size: auto 62px; }
+.lib-group { content-visibility: auto; contain-intrinsic-size: auto 260px; }
 .lib-song__text { flex: 1; min-width: 0; display: flex; flex-direction: column; text-align: left; }
 .lib-song__meta { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* All songs: Tauon-style album groups (header + compact rows). */
@@ -829,7 +832,6 @@ kbd {
     transform-origin: left center;
     transform: scaleX(0);
     transition: transform 150ms linear;
-    will-change: transform;
   }
   .player__center { grid-column: auto; grid-row: auto; }
   .player__seek, .player__side, .player__extra, .player__error { display: none; }
@@ -1866,7 +1868,6 @@ kbd {
   transform-origin: left center;
   transform: scaleX(0);
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
 }
 .xfer-bar__track--indeterminate .xfer-bar__fill {
   width: 42%;

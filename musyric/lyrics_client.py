@@ -2,9 +2,22 @@ import os
 import re
 import urllib.parse
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
-import requests
+
+def _get_requests() -> Any:
+    mod = globals().get("requests")
+    if mod is None:
+        import requests as _requests
+        globals()["requests"] = _requests
+        return _requests
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        return _get_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 USER_AGENT = "Musyric/0.1.1 (https://github.com/ilhamdsofyan/Mu-syr-ic)"
 
@@ -90,7 +103,7 @@ def _fetch_lyrics_ovh(track_name: str, artist_name: str) -> Optional[str]:
     if not artist_q or not track_q:
         return None
     try:
-        resp = requests.get(
+        resp = _get_requests().get(
             f"https://api.lyrics.ovh/v1/{artist_q}/{track_q}",
             headers={"User-Agent": USER_AGENT},
             timeout=5,
@@ -123,6 +136,7 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
 
     best_plain: Optional[LyricsData] = None
 
+    req = _get_requests()
     # 1. Try exact /api/get
     # 1a. With album & duration
     for t in titles_to_try:
@@ -132,7 +146,7 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
         if duration_s:
             params["duration"] = str(duration_s)
         try:
-            resp = requests.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
+            resp = req.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
             if resp.status_code == 200:
                 found = _from_result(resp.json(), duration_s)
                 if found:
@@ -148,7 +162,7 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
         if duration_s:
             params["duration"] = str(duration_s)
         try:
-            resp = requests.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
+            resp = req.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
             if resp.status_code == 200:
                 found = _from_result(resp.json(), duration_s)
                 if found:
@@ -162,7 +176,7 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
     for t in titles_to_try:
         params = {"track_name": t, "artist_name": artist_name}
         try:
-            resp = requests.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
+            resp = req.get(f"{base_url}/get", params=params, headers=headers, timeout=5)
             if resp.status_code == 200:
                 found = _from_result(resp.json(), duration_s)
                 if found:
@@ -182,7 +196,7 @@ def fetch_lyrics(track_name: str, artist_name: str, album_name: Optional[str] = 
 
     for s_params in search_queries:
         try:
-            resp = requests.get(f"{base_url}/search", params=s_params, headers=headers, timeout=5)
+            resp = req.get(f"{base_url}/search", params=s_params, headers=headers, timeout=5)
             if resp.status_code == 200:
                 results = resp.json()
                 if results and isinstance(results, list):

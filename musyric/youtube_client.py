@@ -6,10 +6,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
-import yt_dlp
-from thefuzz import fuzz
-
 from . import config
+
+
+def _load_yt_dlp() -> Any:
+    import yt_dlp as _yt_dlp
+    globals()["yt_dlp"] = _yt_dlp
+    return _yt_dlp
+
+
+def _load_fuzz() -> Any:
+    from thefuzz import fuzz as _fuzz
+    globals()["fuzz"] = _fuzz
+    return _fuzz
+
+
+def __getattr__(name: str) -> Any:
+    if name == "yt_dlp":
+        return _load_yt_dlp()
+    if name == "fuzz":
+        return _load_fuzz()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 BAD_KEYWORDS = [
     'cover', 'karaoke', 'live', 'tribute', 'remix', 'parodi', 'parody',
@@ -58,13 +75,15 @@ def score_candidate(entry: Dict[str, Any], artist: str, track: str, expected_dur
 
     score = 0.0
 
+    fuzz_mod = globals().get("fuzz") or _load_fuzz()
+
     # 1. Title matching with track
-    track_ratio = fuzz.token_set_ratio(norm_track, norm_title)
+    track_ratio = fuzz_mod.token_set_ratio(norm_track, norm_title)
     score += track_ratio * 0.4
 
     # 2. Artist presence in Title or Channel
-    artist_in_channel = fuzz.partial_ratio(norm_artist, norm_channel) >= 80 or norm_artist in norm_channel
-    artist_in_title = fuzz.partial_ratio(norm_artist, norm_title) >= 80 or norm_artist in norm_title
+    artist_in_channel = fuzz_mod.partial_ratio(norm_artist, norm_channel) >= 80 or norm_artist in norm_channel
+    artist_in_title = fuzz_mod.partial_ratio(norm_artist, norm_title) >= 80 or norm_artist in norm_title
 
     if artist_in_channel:
         score += 30.0
@@ -202,7 +221,8 @@ def _search_music(ydl: Any, artist: str, track: str, expected_duration_s: Option
     info = ydl.extract_info(f"https://music.youtube.com/search?q={query}#songs", download=False)
     entries = [e for e in (info or {}).get('entries') or [] if e and e.get('id')]
     norm_track = normalize_text(track)
-    entries.sort(key=lambda e: fuzz.token_set_ratio(norm_track, normalize_text(e.get('title') or '')), reverse=True)
+    fuzz_mod = globals().get("fuzz") or _load_fuzz()
+    entries.sort(key=lambda e: fuzz_mod.token_set_ratio(norm_track, normalize_text(e.get('title') or '')), reverse=True)
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for e in entries[:MUSIC_RESOLVE_LIMIT]:
         try:
@@ -250,7 +270,8 @@ def search_track(artist: str, track: str, expected_duration_s: Optional[int] = N
     all_scored: List[Tuple[float, Dict[str, Any]]] = []
     errors: List[Exception] = []
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    yt_dlp_mod = globals().get("yt_dlp") or _load_yt_dlp()
+    with yt_dlp_mod.YoutubeDL(ydl_opts) as ydl:
         try:
             all_scored.extend(_search_music(ydl, artist, track, expected_duration_s))
         except Exception as e:
@@ -372,7 +393,8 @@ def download_audio(
     hooks = [_build_progress_hook(on_progress)] if on_progress is not None else None
     for attempt in range(max_attempts):
         ydl_opts = _download_opts(output_path, trim_offtopic, progress_hooks=hooks)
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        yt_dlp_mod = globals().get("yt_dlp") or _load_yt_dlp()
+    with yt_dlp_mod.YoutubeDL(ydl_opts) as ydl:
             try:
                 ydl.download([url])
                 return True

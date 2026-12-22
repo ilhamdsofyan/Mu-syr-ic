@@ -1,5 +1,4 @@
 from pathlib import Path
-from mutagen.mp4 import MP4, MP4Cover
 from typing import Optional
 from .itunes_client import TrackInfo
 
@@ -16,6 +15,8 @@ def embed_metadata(
     """Embeds ID3/MP4 metadata, cover art, and lyrics into the audio file."""
     if not file_path.exists():
         return False
+
+    from mutagen.mp4 import MP4, MP4Cover
         
     try:
         audio = MP4(file_path)

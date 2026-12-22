@@ -1168,5 +1168,62 @@ class SidecarShutdownTests(unittest.TestCase):
             sidecar.QUEUE._jobs.clear()
 
 
+class SidecarLazyImportTests(unittest.TestCase):
+    def test_idle_startup_does_not_load_heavy_modules(self) -> None:
+        import json
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code = (
+                "import json, sys, tempfile\n"
+                "from pathlib import Path\n"
+                "from musyric import config, db, service, sidecar\n"
+                f"root = Path({tmp!r})\n"
+                "with config.user_folders(root / 'data', root / 'music'):\n"
+                "    (root / 'data').mkdir(exist_ok=True)\n"
+                "    (root / 'music').mkdir(exist_ok=True)\n"
+                "    db.init_db()\n"
+                "    service.settings_dict()\n"
+                "    service.library_snapshot(sync=False)\n"
+                "heavy = ['yt_dlp', 'thefuzz', 'rapidfuzz', 'mutagen', 'requests', 'asyncio']\n"
+                "loaded = [m for m in heavy if m in sys.modules]\n"
+                "print(json.dumps({'loaded': loaded, 'module_count': len(sys.modules)}))\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+            info = json.loads(proc.stdout.strip())
+            self.assertEqual(info["loaded"], [], f"Unexpected heavy modules loaded at idle: {info}")
+
+    def test_lazy_youtube_search_and_download_work_on_demand(self) -> None:
+        from unittest.mock import MagicMock
+
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value = fake_ydl
+        fake_ydl.__exit__.return_value = False
+        fake_ydl.extract_info.return_value = {
+            "entries": [
+                {
+                    "url": "https://www.youtube.com/watch?v=abc123",
+                    "title": "Yellow Official Audio",
+                    "channel": "Coldplay - Topic",
+                    "duration": 267,
+                }
+            ]
+        }
+        fake_yt_dlp = MagicMock()
+        fake_yt_dlp.YoutubeDL.return_value = fake_ydl
+
+        with mock.patch.object(youtube_client, "yt_dlp", fake_yt_dlp), \
+                mock.patch.object(youtube_client, "_search_music", return_value=[]):
+            match = youtube_client.search_track("Coldplay", "Yellow", expected_duration_s=267)
+            self.assertIsNotNone(match)
+            assert match is not None
+            self.assertEqual(match.url, "https://www.youtube.com/watch?v=abc123")
+            with tempfile.TemporaryDirectory() as tmp:
+                ok = youtube_client.download_audio(match.url, Path(tmp) / "01 - Yellow.m4a")
+                self.assertTrue(ok)
+                fake_ydl.download.assert_called_once_with([match.url])
+
+
 if __name__ == "__main__":
     unittest.main()

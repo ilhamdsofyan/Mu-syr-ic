@@ -6,16 +6,39 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
-import requests
-
 from . import config, db, utils
 from .itunes_client import (
     AlbumInfo, TrackInfo, download_cover_art, get_artist_albums, get_tracks,
     search_albums_by_title, search_songs,
 )
-from .lyrics_client import fetch_lyrics
-from .metadata import embed_metadata
-from .youtube_client import DURATION_TOLERANCE_S, SearchError, download_audio, search_track
+
+DURATION_TOLERANCE_S = 3
+_LAZY_ATTRS = frozenset({"requests", "fetch_lyrics", "embed_metadata", "search_track", "download_audio", "SearchError"})
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        import requests as _requests
+        globals()["requests"] = _requests
+        return _requests
+    if name == "fetch_lyrics":
+        from .lyrics_client import fetch_lyrics as _fetch_lyrics
+        globals()["fetch_lyrics"] = _fetch_lyrics
+        return _fetch_lyrics
+    if name == "embed_metadata":
+        from .metadata import embed_metadata as _embed_metadata
+        globals()["embed_metadata"] = _embed_metadata
+        return _embed_metadata
+    if name in ("search_track", "download_audio", "SearchError"):
+        from . import youtube_client as _yt
+        for attr in ("search_track", "download_audio", "SearchError"):
+            globals().setdefault(attr, getattr(_yt, attr))
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 class StageCallback(Protocol):
     """Receives each stage of a track, in order. Final stages: skipped, done, not_found, failed.
@@ -116,9 +139,11 @@ def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallbac
     trim_offtopic = False
     if url is None:
         on_stage("searching")
+        search_fn = _lazy("search_track")
+        search_err_cls = _lazy("SearchError")
         try:
-            match = search_track(layout.album.artist, track.title, expected_duration_s=duration_s)
-        except SearchError as err:
+            match = search_fn(layout.album.artist, track.title, expected_duration_s=duration_s)
+        except search_err_cls as err:
             on_stage("failed", f"YouTube search failed: {_short_reason(err)}")
             return "failed"
         if match is None:
@@ -139,7 +164,8 @@ def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallbac
     dl_kwargs: Dict[str, Any] = {"trim_offtopic": trim_offtopic}
     if on_progress is not None:
         dl_kwargs["on_progress"] = on_progress
-    if not download_audio(url, partial_path, **dl_kwargs) or not partial_path.is_file():
+    dl_fn = _lazy("download_audio")
+    if not dl_fn(url, partial_path, **dl_kwargs) or not partial_path.is_file():
         on_stage("failed", "Download failed. YouTube may be asking for sign-in cookies; see the log.")
         return "failed"
     try:
@@ -157,11 +183,11 @@ def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallbac
     if actual_s is not None and duration_s and abs(actual_s - duration_s) > DURATION_TOLERANCE_S:
         warning = LENGTH_MISMATCH
     on_stage("lyrics")
-    lyrics = fetch_lyrics(track_name=track.title, artist_name=layout.album.artist, album_name=layout.album.album,
-                          duration_s=round(actual_s) if actual_s else duration_s)
+    lyrics = _lazy("fetch_lyrics")(track_name=track.title, artist_name=layout.album.artist, album_name=layout.album.album,
+                                   duration_s=round(actual_s) if actual_s else duration_s)
 
     on_stage("tagging")
-    embed_metadata(
+    _lazy("embed_metadata")(
         file_path=file_path, track=track, cover_path=layout.cover_path,
         total_tracks=layout.tracks_on_disc(track.disc_number), total_discs=layout.total_discs,
         plain_lyrics=lyrics.plain_lyrics, synced_lyrics=lyrics.synced_lyrics,
@@ -520,7 +546,7 @@ def refetch_lyrics(raw_path: str) -> Dict[str, Optional[str]]:
     except Exception:
         audio = None
 
-    lyrics = fetch_lyrics(track_name=title, artist_name=artist, album_name=album, duration_s=duration_s)
+    lyrics = _lazy("fetch_lyrics")(track_name=title, artist_name=artist, album_name=album, duration_s=duration_s)
     lrc_text = lyrics.synced_lyrics or lyrics.plain_lyrics
     if lrc_text:
         _write_lrc_atomic(path.with_suffix(".lrc"), lrc_text)
@@ -826,8 +852,9 @@ def _parse_version(raw: str) -> Tuple[int, ...]:
 
 def check_update(current_version: str) -> Dict[str, Any]:
     """Opt-in check against GitHub latest release without downloading or forcing installation."""
+    req = _lazy("requests")
     try:
-        resp = requests.get(
+        resp = req.get(
             GITHUB_RELEASES_API,
             headers={
                 "Accept": "application/vnd.github+json",
@@ -835,7 +862,7 @@ def check_update(current_version: str) -> Dict[str, Any]:
             },
             timeout=(4, 8),
         )
-    except requests.RequestException as err:
+    except req.RequestException as err:
         raise RuntimeError(UPDATE_CHECK_FAILED) from err
 
     if resp.status_code == 404:

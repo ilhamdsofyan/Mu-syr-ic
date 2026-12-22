@@ -40,27 +40,54 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   ];
 }
 
+const MAX_ACCENT_CACHE = 32;
+const accentCache = new Map<string, string>();
+
+function getCachedAccent(src: string): string | undefined {
+  const hit = accentCache.get(src);
+  if (hit !== undefined) {
+    accentCache.delete(src);
+    accentCache.set(src, hit);
+  }
+  return hit;
+}
+
+function putCachedAccent(src: string, color: string): void {
+  if (accentCache.has(src)) accentCache.delete(src);
+  accentCache.set(src, color);
+  while (accentCache.size > MAX_ACCENT_CACHE) {
+    const oldest = accentCache.keys().next().value;
+    if (oldest === undefined) break;
+    accentCache.delete(oldest);
+  }
+}
+
 /**
  * Extracts a contrast-safe ambient glow color from album artwork (16x16 downsample + HSL clamp
  * so crisp white text stays readable over the bottom radial gradient).
  */
 export async function extractCoverAccent(src: string): Promise<string> {
   if (!src) return DEFAULT_MINI_ACCENT;
+  const cached = getCachedAccent(src);
+  if (cached !== undefined) return cached;
+
+  const el = new Image();
+  el.crossOrigin = "anonymous";
+  el.decoding = "async";
+  let canvas: HTMLCanvasElement | null = null;
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.crossOrigin = "anonymous";
+    const loaded = await new Promise<HTMLImageElement>((resolve, reject) => {
       el.onload = () => resolve(el);
       el.onerror = () => reject(new Error("image load failed"));
       el.src = src;
     });
 
-    const canvas = document.createElement("canvas");
+    canvas = document.createElement("canvas");
     canvas.width = 16;
     canvas.height = 16;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return DEFAULT_MINI_ACCENT;
-    ctx.drawImage(img, 0, 0, 16, 16);
+    ctx.drawImage(loaded, 0, 0, 16, 16);
     const { data } = ctx.getImageData(0, 0, 16, 16);
 
     let rSum = 0;
@@ -98,8 +125,18 @@ export async function extractCoverAccent(src: string): Promise<string> {
     const clampedS = Math.min(Math.max(s, 0.30), 0.62);
     const clampedL = Math.min(Math.max(l, 0.26), 0.38);
     const [r, g, b] = hslToRgb(h, clampedS, clampedL);
-    return `rgb(${r} ${g} ${b})`;
+    const color = `rgb(${r} ${g} ${b})`;
+    putCachedAccent(src, color);
+    return color;
   } catch {
     return DEFAULT_MINI_ACCENT;
+  } finally {
+    el.onload = null;
+    el.onerror = null;
+    el.src = "";
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
