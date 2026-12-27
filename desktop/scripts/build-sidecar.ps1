@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
     --name "musyric-sidecar-$triple" `
     --paths $repo `
     --collect-submodules yt_dlp `
+    --collect-all yt_dlp_ejs `
     --hidden-import thefuzz `
     --hidden-import thefuzz.fuzz `
     --hidden-import rapidfuzz `

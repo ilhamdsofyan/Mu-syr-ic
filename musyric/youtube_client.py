@@ -183,6 +183,7 @@ def _build_base_ydl_opts() -> Dict[str, Any]:
         'quiet': True,
         'no_warnings': True,
         'js_runtimes': _get_js_runtimes(),
+        'remote_components': ['ejs:github'],
         'socket_timeout': 30,
         'retries': 3,
         'fragment_retries': 3,

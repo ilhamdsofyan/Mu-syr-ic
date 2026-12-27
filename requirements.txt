@@ -1,4 +1,5 @@
 yt-dlp>=2024.0.0
+yt-dlp-ejs>=0.9.0
 mutagen>=1.47.0
 typer>=0.9.0
 rich>=13.0.0

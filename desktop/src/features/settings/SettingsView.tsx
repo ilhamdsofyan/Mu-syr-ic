@@ -330,11 +330,20 @@ export function SettingsView({ settings, downloadsActive, onReplayTour, offline 
               </div>
               <details className="settings__details">
                 <summary>{t("set.ytGuideSummary")}</summary>
-                <ol className="settings__guide-list muted">
+                <ul className="settings__guide-list muted">
                   <li>{t("set.ytGuide1")}</li>
                   <li>{t("set.ytGuide2")}</li>
-                  <li>{t("set.ytGuide3")}</li>
+                </ul>
+                <p className="settings__guide-heading">{t("set.ytGuide3")}</p>
+                <ol className="settings__guide-list muted">
+                  <li>{t("set.ytCookieStep1")}</li>
+                  <li>{t("set.ytCookieStep2")}</li>
+                  <li>{t("set.ytCookieStep3")}</li>
+                  <li>{t("set.ytCookieStep4")}</li>
+                  <li>{t("set.ytCookieStep5")}</li>
+                  <li>{t("set.ytCookieStep6")}</li>
                 </ol>
+                <p className="muted settings__guide-safety">{t("set.ytGuideFirefoxNote")}</p>
                 <p className="muted settings__guide-safety">{t("set.ytGuideSafety")}</p>
               </details>
             </section>

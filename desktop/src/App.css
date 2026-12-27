@@ -340,6 +340,7 @@ h1, h2, p { margin: 0; }
 }
 .settings__details summary { cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--md-on-surface); }
 .settings__details summary:focus-visible { outline: 2px solid var(--md-focus-ring); outline-offset: 2px; border-radius: 4px; }
+.settings__guide-heading { margin: 10px 0 0; font-size: 13px; font-weight: 600; color: var(--md-on-surface); }
 .settings__guide-list { margin: 8px 0 6px; padding-left: 20px; display: grid; gap: 4px; font-size: 13px; }
 .settings__guide-safety { margin: 0; font-size: 12.5px; }
 .guide h3 { font-size: 17px; font-weight: 700; margin: 8px 0 6px; scroll-margin-top: 12px; }

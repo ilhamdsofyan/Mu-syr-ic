@@ -76,10 +76,26 @@ const en: Section[] = [
     ],
   },
   {
+    id: "cookies", title: "How to export cookies.txt (optional)", blocks: [
+      { kind: "p", text: "You do not need cookies while downloads work normally. If YouTube asks for verification, wait 10–30 minutes or switch networks first. With **Firefox**, you can just sign in to YouTube there and pick **Firefox** in **Settings → YouTube session** without exporting a file." },
+      { kind: "p", text: "**Chrome / Edge — exact export steps:**" },
+      { kind: "ol", items: [
+        "Install **Get cookies.txt LOCALLY** from the Chrome Web Store (works in both Chrome and Edge).",
+        "Open `chrome://extensions` (or `edge://extensions`), click **Details** on the extension, and turn on **Allow in Incognito** (Edge: **Allow in InPrivate**).",
+        "Press [[Ctrl]]+[[Shift]]+[[N]] to open an Incognito/InPrivate window, visit `https://www.youtube.com`, and sign in with a spare Google account.",
+        "Stay on the YouTube tab, click the **Extensions** (puzzle) icon in the top right, open **Get cookies.txt LOCALLY**, and click **Export** (current tab only). A file like `www.youtube.com_cookies.txt` downloads to your **Downloads** folder.",
+        "Close the Incognito/InPrivate window immediately. **Do not click Sign out**—just close the window so the exported cookie stays valid.",
+        "In Mu(syr)ic, go to **Settings → YouTube session**, click **Import cookies.txt…**, and choose `www.youtube.com_cookies.txt` from **Downloads**.",
+      ] },
+      { kind: "p", text: "**Firefox export:** install **Get cookies.txt LOCALLY** from `addons.mozilla.org`, open `about:addons`, enable **Run in Private Windows**, press [[Ctrl]]+[[Shift]]+[[P]], sign in at `https://www.youtube.com`, click the extension to **Export** the current site, close the Private window, then import the file in Settings." },
+      { kind: "p", muted: true, text: "Never share `cookies.txt` with anyone: it acts like a login session. Click **Clear session** in Settings anytime to remove it." },
+    ],
+  },
+  {
     id: "trouble", title: "Troubleshooting", blocks: [
       { kind: "dl", items: [
         ["\"Download engine stopped\"", "Close and reopen the app. If it keeps happening, your antivirus may be blocking `musyric-sidecar.exe`."],
-        ["Every song fails with \"sign in to confirm you're not a bot\"", "YouTube is limiting this connection. Wait and retry later, or switch networks."],
+        ["Every song fails with verification / bot check", "YouTube is limiting this connection. Wait and retry later, switch networks, or enable **Settings → YouTube session** (see the cookies.txt section above)."],
         ["Searches fail on a new computer", "YouTube needs a JavaScript runtime: install Node.js or Deno, then restart the app."],
         ["A song won't play", "Its file was moved, renamed or deleted. Download the album again from Search."],
         ["No lyrics", "LRCLIB had no lyrics for that song when it was downloaded."],
@@ -160,10 +176,26 @@ const id: Section[] = [
     ],
   },
   {
+    id: "cookies", title: "Cara ekspor cookies.txt dari browser (opsional)", blocks: [
+      { kind: "p", text: "Selama unduhan lancar, Anda tidak perlu cookies. Jika YouTube meminta verifikasi, tunggu 10–30 menit atau pindah jaringan dulu. Jika memakai **Firefox**, Anda cukup login YouTube di sana lalu pilih **Firefox** di **Pengaturan → Sesi YouTube** tanpa ekspor file." },
+      { kind: "p", text: "**Chrome / Edge — langkah ekspor:**" },
+      { kind: "ol", items: [
+        "Pasang ekstensi **Get cookies.txt LOCALLY** dari Chrome Web Store (berfungsi di Chrome maupun Edge).",
+        "Buka `chrome://extensions` (atau `edge://extensions`), klik **Details / Detail** pada ekstensi tersebut, lalu aktifkan **Allow in Incognito** (Edge: **Izinkan di InPrivate**).",
+        "Tekan [[Ctrl]]+[[Shift]]+[[N]] untuk membuka jendela Incognito/InPrivate, buka `https://www.youtube.com`, lalu login memakai akun Google cadangan.",
+        "Tetap di tab YouTube, klik ikon **Extensions** (puzzle) di pojok kanan atas browser, klik **Get cookies.txt LOCALLY**, lalu klik **Export** (khusus tab YouTube). File seperti `www.youtube.com_cookies.txt` akan tersimpan di folder **Downloads**.",
+        "Langsung tutup jendela Incognito/InPrivate. **Jangan klik Sign out / Keluar**—cukup tutup jendelanya supaya cookie tetap berlaku.",
+        "Di Mu(syr)ic, buka **Pengaturan → Sesi YouTube**, klik **Impor cookies.txt…**, lalu pilih `www.youtube.com_cookies.txt` dari folder **Downloads**.",
+      ] },
+      { kind: "p", text: "**Ekspor dari Firefox:** pasang **Get cookies.txt LOCALLY** dari `addons.mozilla.org`, buka `about:addons`, aktifkan **Run in Private Windows**, tekan [[Ctrl]]+[[Shift]]+[[P]], login `https://www.youtube.com`, klik ekstensi untuk **Export** situs ini, tutup jendela Private, lalu impor file tersebut di Pengaturan." },
+      { kind: "p", muted: true, text: "Jangan pernah membagikan file `cookies.txt` ke siapa pun karena isinya setara sesi login. Klik **Hapus sesi** di Pengaturan kapan saja untuk menghapusnya." },
+    ],
+  },
+  {
     id: "trouble", title: "Mengatasi masalah", blocks: [
       { kind: "dl", items: [
         ["\"Mesin unduh berhenti\"", "Tutup lalu buka lagi aplikasinya. Kalau terus terjadi, antivirus mungkin memblokir `musyric-sidecar.exe`."],
-        ["Semua lagu gagal dengan \"sign in to confirm you're not a bot\"", "YouTube sedang membatasi koneksi ini. Tunggu lalu coba lagi nanti, atau ganti jaringan."],
+        ["Semua lagu gagal karena verifikasi YouTube / bot check", "YouTube sedang membatasi koneksi ini. Tunggu lalu coba lagi nanti, pindah jaringan, atau aktifkan **Pengaturan → Sesi YouTube** (lihat panduan cookies.txt di atas)."],
         ["Pencarian gagal di komputer baru", "YouTube butuh runtime JavaScript: pasang Node.js atau Deno, lalu buka ulang aplikasinya."],
         ["Lagu tidak mau diputar", "File-nya dipindah, diganti nama, atau dihapus. Unduh ulang albumnya dari Cari."],
         ["Tidak ada lirik", "LRCLIB tidak punya lirik untuk lagu itu saat diunduh."],
