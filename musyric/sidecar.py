@@ -44,6 +44,8 @@ _write_lock = threading.Lock()
 _shutdown_event = threading.Event()
 MAX_LINE = 1_000_000
 MAX_QUEUED_JOBS = 50
+MAX_ARTIST_SYNC_BATCH = 60
+ARTIST_SYNC_DELAY_S = 0.35
 YOUTUBE_HOSTS = {"www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 
 Key = Tuple[int, int]
@@ -238,6 +240,143 @@ def _run_job(job: Job) -> None:
 QUEUE = DownloadQueue()
 
 
+class ArtistSyncWorker:
+    """Fetches local artist portraits on a single background thread without blocking playback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = False
+        self._cancel = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._total = 0
+
+    def start(self, *, force: bool = False, artist_keys: Optional[List[str]] = None) -> Dict[str, Any]:
+        with self._lock:
+            if self._running:
+                return {"started": False, "already_running": True, "total": self._total}
+            targets = service.list_artists_for_sync(force=force, limit=MAX_ARTIST_SYNC_BATCH)
+            if artist_keys:
+                wanted = set(artist_keys)
+                targets = [t for t in targets if t["artist_key"] in wanted]
+            if not targets:
+                _emit({
+                    "event": "artist_sync",
+                    "data": {
+                        "state": "done",
+                        "processed": 0,
+                        "total": 0,
+                        "matched": 0,
+                        "not_found": 0,
+                        "failed": 0,
+                        "current": None,
+                        "offline": False,
+                    },
+                })
+                return {"started": False, "already_running": False, "total": 0}
+            self._cancel.clear()
+            self._running = True
+            self._total = len(targets)
+            self._worker = threading.Thread(target=self._run, args=(targets, force), daemon=True)
+            self._worker.start()
+            return {"started": True, "already_running": False, "total": len(targets)}
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def _run(self, targets: List[Dict[str, Any]], force: bool) -> None:
+        from . import artist_image_client
+
+        total = len(targets)
+        processed = 0
+        matched = 0
+        not_found = 0
+        failed = 0
+        offline = False
+        cancelled = False
+
+        _emit({
+            "event": "artist_sync",
+            "data": {
+                "state": "running",
+                "processed": 0,
+                "total": total,
+                "matched": 0,
+                "not_found": 0,
+                "failed": 0,
+                "current": None,
+                "offline": False,
+            },
+        })
+
+        try:
+            for idx, target in enumerate(targets):
+                if self._cancel.is_set() or _shutdown_event.is_set():
+                    cancelled = True
+                    break
+                display = target["display_name"]
+                akey = target["artist_key"]
+                try:
+                    updated = service.sync_artist_image_one(akey, force=force)
+                    status = updated.get("image_status")
+                    if status == "matched":
+                        matched += 1
+                    elif status == "not_found":
+                        not_found += 1
+                    else:
+                        failed += 1
+                    _emit({"event": "artist_image_updated", "data": updated})
+                except artist_image_client.ArtistImageNetworkError:
+                    offline = True
+                    break
+                except artist_image_client.ArtistImageRateLimitError:
+                    failed += 1
+                    if self._cancel.wait(2.0):
+                        cancelled = True
+                        break
+                except Exception as err:
+                    log.warning("artist photo sync failed for %s: %s", akey, err)
+                    failed += 1
+
+                processed += 1
+                _emit({
+                    "event": "artist_sync",
+                    "data": {
+                        "state": "running",
+                        "processed": processed,
+                        "total": total,
+                        "matched": matched,
+                        "not_found": not_found,
+                        "failed": failed,
+                        "current": display,
+                        "offline": False,
+                    },
+                })
+                if idx + 1 < total and self._cancel.wait(ARTIST_SYNC_DELAY_S):
+                    cancelled = True
+                    break
+        finally:
+            with self._lock:
+                self._running = False
+                self._total = 0
+            terminal = "offline" if offline else ("cancelled" if cancelled else "done")
+            _emit({
+                "event": "artist_sync",
+                "data": {
+                    "state": terminal,
+                    "processed": processed,
+                    "total": total,
+                    "matched": matched,
+                    "not_found": not_found,
+                    "failed": failed,
+                    "current": None,
+                    "offline": offline,
+                },
+            })
+
+
+ARTIST_SYNC = ArtistSyncWorker()
+
+
 def _download(params: Dict[str, Any]) -> Dict[str, Any]:
     album_dict = params.get("album")
     if not isinstance(album_dict, dict):
@@ -263,10 +402,14 @@ def _cancel(params: Dict[str, Any]) -> Dict[str, Any]:
 
 def _publish_settings() -> Dict[str, Any]:
     data = service.settings_dict()
-    try:
-        Path(data["music_dir"]).mkdir(parents=True, exist_ok=True)
-    except OSError as err:
-        log.warning("could not create music folder %s: %s", data["music_dir"], err)
+    for key in ("music_dir", "artist_images_dir"):
+        target = data.get(key)
+        if not target:
+            continue
+        try:
+            Path(target).mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            log.warning("could not create %s folder %s: %s", key, target, err)
     _emit({"event": "settings", "data": data})
     return data
 
@@ -274,18 +417,56 @@ def _publish_settings() -> Dict[str, Any]:
 def _set_settings(params: Dict[str, Any]) -> Dict[str, Any]:
     music_dir = params.get("music_dir")
     quality = params.get("quality")
+    cookies_browser = params.get("cookies_browser")
     if music_dir is not None and not isinstance(music_dir, str):
         raise ValueError("music_dir must be a string")
     if quality is not None and not isinstance(quality, str):
         raise ValueError("quality must be a string")
+    if cookies_browser is not None and not isinstance(cookies_browser, str):
+        raise ValueError("cookies_browser must be a string")
     if music_dir is not None and QUEUE.busy():
         raise RuntimeError("Wait for the downloads to finish before changing the music folder.")
-    config.save_settings(music_dir=music_dir, quality=quality)
+    config.save_settings(music_dir=music_dir, quality=quality, cookies_browser=cookies_browser)
     return _publish_settings()
+
+
+def _import_cookies(params: Dict[str, Any]) -> Dict[str, Any]:
+    path = _require_str(params, "path", max_len=1000)
+    config.import_cookies_file(path)
+    return _publish_settings()
+
+
+def _clear_cookies(_params: Dict[str, Any]) -> Dict[str, Any]:
+    config.remove_cookies_file()
+    config.save_settings(cookies_browser="")
+    return _publish_settings()
+
+
+def _sync_artist_images(params: Dict[str, Any]) -> Dict[str, Any]:
+    force = params.get("force", False)
+    if not isinstance(force, bool):
+        raise ValueError("force must be a boolean")
+    raw_keys = params.get("artist_keys")
+    artist_keys: Optional[List[str]] = None
+    if raw_keys is not None:
+        if not isinstance(raw_keys, list) or len(raw_keys) > MAX_ARTIST_SYNC_BATCH:
+            raise ValueError(f"artist_keys must be a list of at most {MAX_ARTIST_SYNC_BATCH} strings")
+        if not all(isinstance(k, str) and k.strip() and len(k) <= 200 for k in raw_keys):
+            raise ValueError("each artist_key must be a non-empty string")
+        artist_keys = [k.strip() for k in raw_keys]
+    return ARTIST_SYNC.start(force=force, artist_keys=artist_keys)
+
+
+def _refresh_artist_image(params: Dict[str, Any]) -> Dict[str, Any]:
+    akey = _require_str(params, "artist_key", max_len=200)
+    updated = service.sync_artist_image_one(akey, force=True, exclude_current=True)
+    _emit({"event": "artist_image_updated", "data": updated})
+    return updated
 
 
 def _shutdown(_params: Dict[str, Any]) -> Dict[str, Any]:
     QUEUE.cancel(None)
+    ARTIST_SYNC.cancel()
     _shutdown_event.set()
     return {"shutting_down": True}
 
@@ -303,6 +484,8 @@ METHODS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "history": lambda _p: service.library_albums(),
     "settings": lambda _p: _publish_settings(),
     "set_settings": _set_settings,
+    "import_cookies": _import_cookies,
+    "clear_cookies": _clear_cookies,
     "library_tracks": lambda p: service.library_tracks(_require_int(p, "collection_id")),
     "library_all_tracks": lambda _p: service.library_all_tracks(),
     "library_snapshot": lambda _p: service.library_snapshot(),
@@ -312,6 +495,8 @@ METHODS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "refetch_lyrics": lambda p: service.refetch_lyrics(_require_str(p, "path", max_len=1000)),
     "delete_track": lambda p: service.delete_track(_require_str(p, "path", max_len=1000), is_album_busy=QUEUE.has_active_album),
     "delete_album": lambda p: service.delete_album(_require_int(p, "collection_id"), is_album_busy=QUEUE.has_active_album),
+    "sync_artist_images": _sync_artist_images,
+    "refresh_artist_image": _refresh_artist_image,
     "check_update": lambda p: service.check_update(_require_str(p, "current_version", max_len=40)),
 }
 

@@ -17,16 +17,51 @@ import { formatTime } from "../../lib/lrc";
 import { request, SERVER_MODE } from "../../lib/engine";
 import { usePlaylists, type LocalPlaylist } from "../../lib/playlists";
 import {
-  isDeleteResult, isLibrarySnapshot, isLibraryTrack, listOf,
-  type HistoryEntry, type LibrarySong, type LibraryTrack,
+  isArtistSyncStart, isDeleteResult, isLibraryArtist, isLibrarySnapshot, isLibraryTrack, listOf,
+  type ArtistSyncEvent, type HistoryEntry, type LibraryArtist, type LibrarySong, type LibraryTrack,
 } from "../../lib/types";
 import { usePlayer } from "../player/PlayerProvider";
 import type { PlayItem } from "../player/queue";
 import { useQueueActions } from "../player/useQueueActions";
+import { artistInitials, buildArtistSummaries, type ArtistSummary } from "./artistOrder";
 import { PlaylistPickerDialog } from "./PlaylistPickerDialog";
 
-type LibraryMode = "albums" | "songs" | "favorites" | "playlists";
+type LibraryMode = "albums" | "artists" | "songs" | "favorites" | "playlists";
 type DeleteScope = "everywhere" | "device";
+
+const artistPhotoSrc = (artist: Pick<ArtistSummary, "image_path" | "image_sha256">): string | null => {
+  if (!artist.image_path) return null;
+  const base = convertFileSrc(artist.image_path);
+  return artist.image_sha256 ? `${base}?v=${artist.image_sha256.slice(0, 12)}` : base;
+};
+
+function ArtistAvatar({
+  artist,
+  size = "sm",
+}: {
+  artist: Pick<ArtistSummary, "display_name" | "image_path" | "image_sha256" | "fallback_cover">;
+  size?: "sm" | "lg";
+}) {
+  const src = artistPhotoSrc(artist);
+  const className = size === "lg" ? "lib-artist-avatar lib-artist-avatar--lg" : "lib-artist-avatar";
+  const px = size === "lg" ? 120 : 48;
+  if (src) {
+    return size === "lg"
+      ? <img className={className} src={src} alt="" width={px} height={px} decoding="async" draggable={false} />
+      : <ThumbImage className={className} src={src} alt="" width={px} height={px} />;
+  }
+  if (artist.fallback_cover) {
+    const coverSrc = convertFileSrc(artist.fallback_cover);
+    return size === "lg"
+      ? <img className={className} src={coverSrc} alt="" width={px} height={px} decoding="async" draggable={false} />
+      : <ThumbImage className={className} src={coverSrc} alt="" width={px} height={px} />;
+  }
+  return (
+    <span className={`${className} lib-artist-avatar--initials`} aria-hidden="true">
+      {artistInitials(artist.display_name)}
+    </span>
+  );
+}
 
 let uidCounter = 0;
 const normPath = (p: string): string => p.replace(/\\/g, "/");
@@ -200,7 +235,7 @@ const MODE_STORAGE_KEY = "musyric.libraryMode";
 const initialMode = (): LibraryMode => {
   try {
     const raw = window.localStorage.getItem(MODE_STORAGE_KEY);
-    if (raw === "songs" || raw === "favorites" || raw === "playlists") return raw;
+    if (raw === "artists" || raw === "songs" || raw === "favorites" || raw === "playlists") return raw;
     return "albums";
   } catch {
     return "albums";
@@ -219,6 +254,10 @@ export function LibraryView({
   onQueryChange,
   initialOpenAlbumId = null,
   onOpenAlbumChange,
+  initialOpenArtistKey = null,
+  onOpenArtistChange,
+  artistSync = null,
+  artistPatches,
 }: {
   refreshKey: number;
   onPlayed: () => void;
@@ -231,6 +270,10 @@ export function LibraryView({
   onQueryChange?: (q: string) => void;
   initialOpenAlbumId?: number | null;
   onOpenAlbumChange?: (id: number | null) => void;
+  initialOpenArtistKey?: string | null;
+  onOpenArtistChange?: (key: string | null) => void;
+  artistSync?: ArtistSyncEvent | null;
+  artistPatches?: ReadonlyMap<string, LibraryArtist>;
 }) {
   const { t, engine } = useI18n();
   const player = usePlayer();
@@ -238,10 +281,18 @@ export function LibraryView({
   const plStore = usePlaylists();
   const { addToQueue, playNext } = useQueueActions();
   const [mode, setModeState] = useState<LibraryMode>(initialMode);
+  const [backendArtists, setBackendArtists] = useState<LibraryArtist[] | undefined>(undefined);
+  const [openArtistKey, setOpenArtistKeyState] = useState<string | null>(initialOpenArtistKey);
+  const setOpenArtistKey = useCallback((next: string | null) => {
+    setOpenArtistKeyState(next);
+    onOpenArtistChange?.(next);
+  }, [onOpenArtistChange]);
+  const [refreshingArtistKey, setRefreshingArtistKey] = useState<string | null>(null);
   const setMode = (next: LibraryMode) => {
     setMenu(null);
     setModeState(next);
     setOpenPlaylistId(null);
+    if (next !== "artists") setOpenArtistKey(null);
     try {
       window.localStorage.setItem(MODE_STORAGE_KEY, next);
     } catch {
@@ -294,13 +345,19 @@ export function LibraryView({
         if (deletingScope === null) setPendingDelete(null);
         return true;
       }
+      if (open) {
+        setOpen(null);
+        return true;
+      }
+      if (openArtistKey) {
+        setOpenArtistKey(null);
+        return true;
+      }
       if (openPlaylistId) {
         setOpenPlaylistId(null);
         return true;
       }
-      if (!open) return false;
-      setOpen(null);
-      return true;
+      return false;
     };
   }
 
@@ -309,6 +366,7 @@ export function LibraryView({
       const snap = await request("library_snapshot", {}, isLibrarySnapshot);
       setHistory({ state: "ok", data: snap.albums });
       setSongs({ state: "ok", data: snap.songs });
+      setBackendArtists(snap.artists);
       setOpen((prev) => {
         if (prev && snap.albums.some((h) => h.collection_id === prev.collection_id)) return prev;
         if (!prev && initialOpenAlbumIdRef.current !== null) {
@@ -330,6 +388,29 @@ export function LibraryView({
   const all = history.state === "ok" ? history.data : [];
   const allSongs = songs.state === "ok" ? songs.data : [];
   const totalBytes = useMemo(() => allSongs.reduce((acc, s) => acc + (s.size_bytes ?? 0), 0), [allSongs]);
+  const mergedBackendArtists = useMemo(() => {
+    if (!artistPatches || artistPatches.size === 0) return backendArtists;
+    if (!backendArtists) return [...artistPatches.values()];
+    const byKey = new Map<string, LibraryArtist>();
+    for (const a of backendArtists) byKey.set(a.artist_key, a);
+    for (const [k, patched] of artistPatches) {
+      const prev = byKey.get(k);
+      byKey.set(k, prev ? { ...prev, ...patched, album_count: prev.album_count, song_count: prev.song_count, fallback_cover: prev.fallback_cover } : patched);
+    }
+    return [...byKey.values()];
+  }, [backendArtists, artistPatches]);
+  const artists = useMemo(
+    () => buildArtistSummaries(all, allSongs, mergedBackendArtists),
+    [all, allSongs, mergedBackendArtists],
+  );
+  const shownArtists = useMemo(() => {
+    const q = fold(query.trim());
+    return q ? artists.filter((a) => fold(a.display_name).includes(q)) : artists;
+  }, [artists, query]);
+  const openArtist = useMemo(
+    () => (openArtistKey ? artists.find((a) => a.artist_key === openArtistKey) ?? null : null),
+    [artists, openArtistKey],
+  );
   const songByNormPath = useMemo(() => {
     const map = new Map<string, LibrarySong>();
     for (const s of allSongs) map.set(normPath(s.path), s);
@@ -527,6 +608,94 @@ export function LibraryView({
     return entries;
   };
 
+  const triggerArtistSync = useCallback(() => {
+    if (SERVER_MODE || offline || artistSync?.state === "running") return;
+    void request("sync_artist_images", { force: false }, isArtistSyncStart)
+      .catch((err: unknown) => {
+        notify({ message: engine(errorText(err)), tone: "error", key: "artist-sync" });
+      });
+  }, [offline, artistSync?.state, notify, engine]);
+
+  const refreshOneArtist = useCallback((artist: ArtistSummary) => {
+    if (SERVER_MODE || offline || refreshingArtistKey !== null) return;
+    setRefreshingArtistKey(artist.artist_key);
+    void request("refresh_artist_image", { artist_key: artist.artist_key }, isLibraryArtist)
+      .then((updated) => {
+        setBackendArtists((prev) => {
+          const list = prev ? [...prev] : [];
+          const idx = list.findIndex((a) => a.artist_key === updated.artist_key);
+          if (idx >= 0) {
+            list[idx] = {
+              ...list[idx],
+              ...updated,
+              album_count: list[idx].album_count,
+              song_count: list[idx].song_count,
+              fallback_cover: list[idx].fallback_cover,
+            };
+          } else {
+            list.push(updated);
+          }
+          return list;
+        });
+        notify({
+          message: updated.image_status === "matched"
+            ? t("lib.artistPhotoUpdated", { artist: artist.display_name })
+            : t("lib.artistPhotoNotFound", { artist: artist.display_name }),
+          tone: updated.image_status === "matched" ? "success" : "info",
+          key: `artist-photo-${artist.artist_key}`,
+        });
+      })
+      .catch((err: unknown) => {
+        notify({ message: engine(errorText(err)), tone: "error", key: `artist-photo-${artist.artist_key}` });
+      })
+      .finally(() => setRefreshingArtistKey(null));
+  }, [offline, refreshingArtistKey, notify, t, engine]);
+
+  const buildArtistItems = (artist: ArtistSummary): ActionMenuItem[] => {
+    const items = songsToItems(artist.songs);
+    const entries: ActionMenuItem[] = [
+      {
+        id: "playArtist",
+        label: t("lib.menuPlayArtist"),
+        icon: "play",
+        disabled: items.length === 0,
+        onSelect: () => { player.playList(items, 0); onPlayed(); },
+      },
+      {
+        id: "shuffleArtist",
+        label: t("lib.menuShuffleArtist"),
+        icon: "shuffle",
+        disabled: items.length === 0,
+        onSelect: () => { player.playList(items, 0, true); onPlayed(); },
+      },
+      {
+        id: "playNext",
+        label: t("lib.menuPlayNext"),
+        icon: "playNext",
+        disabled: items.length === 0,
+        onSelect: () => playNext(items),
+      },
+      {
+        id: "addQueue",
+        label: t("lib.menuAddQueue"),
+        icon: "plus",
+        disabled: items.length === 0,
+        onSelect: () => addToQueue(items),
+      },
+    ];
+    if (!SERVER_MODE) {
+      entries.push({
+        id: "refreshArtistPhoto",
+        label: t("lib.menuRefreshArtistPhoto"),
+        icon: "refresh",
+        separatorBefore: true,
+        disabled: offline || refreshingArtistKey !== null,
+        onSelect: () => refreshOneArtist(artist),
+      });
+    }
+    return entries;
+  };
+
   const toggleButtonMenu = (e: MouseEvent<HTMLButtonElement>, targetKey: string, ariaLabel: string, items: ActionMenuItem[]) => {
     e.stopPropagation();
     if (menu?.targetKey === targetKey) {
@@ -695,11 +864,13 @@ export function LibraryView({
 
   const playTarget = mode === "songs"
     ? shownSongs
-    : mode === "favorites"
-      ? favoriteSongs
-      : mode === "playlists" && activePlaylist
-        ? activePlaylistSongs
-        : allSongs;
+    : mode === "artists"
+      ? (openArtist ? openArtist.songs : shownArtists.flatMap((a) => a.songs))
+      : mode === "favorites"
+        ? favoriteSongs
+        : mode === "playlists" && activePlaylist
+          ? activePlaylistSongs
+          : allSongs;
   const playAll = () => {
     if (playTarget.length === 0) return;
     player.playList(songsToItems(playTarget), 0);
@@ -745,6 +916,150 @@ export function LibraryView({
             openContextMenu(e, key, t("lib.moreTrack", { title: song.title }), buildTrackItems(song, open.artist, open.album, open.collection_id, busy))}
           onRequestDeleteAlbum={(tracks) => openAlbumDelete(open.collection_id, open.album, open.artist, tracks)}
         />
+        {actionMenu}
+        {dialogs}
+      </main>
+    );
+  }
+
+  if (mode === "artists" && openArtist) {
+    const artistItems = songsToItems(openArtist.songs);
+    const indexByPath = new Map<string, number>();
+    openArtist.songs.forEach((s, idx) => indexByPath.set(s.path, idx));
+    const refreshingThis = refreshingArtistKey === openArtist.artist_key;
+    return (
+      <main className="library">
+        <div className="lib-album">
+          <div className="lib-album__bar">
+            <Button variant="ghost" onClick={() => { setMenu(null); setOpenArtistKey(null); }}>
+              <Icon name="chevronLeft" size={18} />
+              <span>{t("lib.backArtists")}</span>
+            </Button>
+          </div>
+          <div className="detail__head detail__head--lib detail__head--artist">
+            <ArtistAvatar artist={openArtist} size="lg" />
+            <div className="detail__head-text">
+              <p className="eyebrow">{t("lib.artistEyebrow", { albums: openArtist.album_count, songs: openArtist.song_count })}</p>
+              <h2>{openArtist.display_name}</h2>
+            </div>
+            <div className="lib-album__actions">
+              <Button variant="primary" disabled={artistItems.length === 0} onClick={() => { player.playList(artistItems, 0); onPlayed(); }}>
+                <Icon name="play" size={18} /> {t("lib.playArtist")}
+              </Button>
+              <Button disabled={artistItems.length === 0} onClick={() => { player.playList(artistItems, 0, true); onPlayed(); }}>
+                <Icon name="shuffle" size={18} /> {t("lib.shuffleArtist")}
+              </Button>
+              <Button disabled={artistItems.length === 0} onClick={() => playNext(artistItems)}>
+                <Icon name="playNext" size={18} /> {t("lib.playNext")}
+              </Button>
+              <Button disabled={artistItems.length === 0} onClick={() => addToQueue(artistItems)}>
+                <Icon name="plus" size={18} /> {t("lib.addQueue")}
+              </Button>
+              {!SERVER_MODE && (
+                <Button variant="ghost" disabled={offline || refreshingArtistKey !== null} onClick={() => refreshOneArtist(openArtist)}>
+                  <Icon name="refresh" size={18} /> {refreshingThis ? t("lib.refreshingArtistPhoto") : t("lib.menuRefreshArtistPhoto")}
+                </Button>
+              )}
+            </div>
+          </div>
+          {openArtist.songs.length === 0 ? (
+            <p className="muted pad">{t("lib.noFiles")}</p>
+          ) : (
+            <div className="lib-groups">
+              {openArtist.albums.map((alb) => {
+                const albumSongs = openArtist.songs.filter((s) => s.collection_id === alb.collection_id);
+                if (albumSongs.length === 0) return null;
+                const multiDisc = albumSongs.some((s) => s.disc > 1);
+                const cover = albumSongs.find((s) => s.cover)?.cover ?? null;
+                const albumBusy = activeAlbumIds?.has(alb.collection_id) ?? false;
+                const groupKey = `artist-album:${alb.collection_id}`;
+                const groupMenuOpen = menu?.targetKey === groupKey;
+                const groupLabel = t("lib.moreAlbum", { album: alb.album });
+                const getGroupItems = () =>
+                  buildAlbumItems(alb.collection_id, alb.album, alb.artist, albumSongs, alb.folder_path, albumBusy);
+                return (
+                  <section key={alb.collection_id} className="lib-group" aria-label={alb.album}>
+                    <header
+                      className="lib-group__head lib-group__head--clickable"
+                      role="button"
+                      tabIndex={0}
+                      data-menu-open={groupMenuOpen || undefined}
+                      onClick={() => { setMenu(null); setOpen(alb); }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setMenu(null);
+                          setOpen(alb);
+                        }
+                      }}
+                      onContextMenu={(e) => openContextMenu(e, groupKey, groupLabel, getGroupItems())}
+                    >
+                      {cover ? (
+                        <ThumbImage className="lib-group__cover" src={convertFileSrc(cover)} alt="" width={44} height={44} />
+                      ) : (
+                        <span className="lib-group__cover lib-song__cover--empty" aria-hidden="true"><Icon name="note" size={18} /></span>
+                      )}
+                      <span className="lib-group__text">
+                        <span className="lib-group__album">{alb.album}{alb.year ? ` (${alb.year})` : ""}</span>
+                        <span className="muted lib-group__artist num">{t("lib.songCount", { n: albumSongs.length })}</span>
+                      </span>
+                      <span className="lib-track__actions">
+                        <IconButton
+                          icon="moreVertical"
+                          label={groupLabel}
+                          aria-haspopup="menu"
+                          aria-expanded={groupMenuOpen}
+                          onClick={(e) => toggleButtonMenu(e, groupKey, groupLabel, getGroupItems())}
+                        />
+                      </span>
+                    </header>
+                    <ol className="lib-tracks">
+                      {albumSongs.map((s) => {
+                        const startIdx = indexByPath.get(s.path) ?? 0;
+                        const playingThis = player.current?.path === s.path;
+                        const targetKey = `artist-track:${s.path}`;
+                        const menuOpen = menu?.targetKey === targetKey;
+                        const trackLabel = t("lib.moreTrack", { title: s.title });
+                        const num = multiDisc ? `${s.disc}-${String(s.track).padStart(2, "0")}` : String(s.track).padStart(2, "0");
+                        const getTrackItems = () => buildTrackItems(s, s.artist, s.album, s.collection_id, albumBusy);
+                        return (
+                          <li
+                            key={s.path}
+                            className="lib-track"
+                            data-playing={playingThis || undefined}
+                            data-menu-open={menuOpen || undefined}
+                            onContextMenu={(e) => openContextMenu(e, targetKey, trackLabel, getTrackItems())}
+                          >
+                            <Button variant="row" aria-current={playingThis || undefined} aria-label={t("lib.playTrack", { title: s.title })}
+                              onClick={() => { setMenu(null); player.playList(songsToItems(openArtist.songs), startIdx); onPlayed(); }}>
+                              <span className="track__no num">
+                                {playingThis && player.playing
+                                  ? <span className="eq" role="img" aria-label={t("lib.playing")}><span /><span /><span /></span>
+                                  : num}
+                              </span>
+                              <span className="lib-track__title">{s.title}</span>
+                              {s.has_lyrics && <span className="muted lib-track__tag">{t("lib.lyrics")}</span>}
+                              <span className="num lib-row__time">{s.duration ? formatTime(s.duration) : ""}</span>
+                            </Button>
+                            <span className="lib-track__actions">
+                              <IconButton
+                                icon="moreVertical"
+                                label={trackLabel}
+                                aria-haspopup="menu"
+                                aria-expanded={menuOpen}
+                                onClick={(e) => toggleButtonMenu(e, targetKey, trackLabel, getTrackItems())}
+                              />
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
         {actionMenu}
         {dialogs}
       </main>
@@ -802,6 +1117,9 @@ export function LibraryView({
               {t("lib.count", { n: all.length })}{totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}
             </span>
           )}
+          {mode === "artists" && artists.length > 0 && (
+            <span className="muted num">{t("lib.artistCount", { n: shownArtists.length })}</span>
+          )}
           {mode === "songs" && allSongs.length > 0 && (
             <span className="muted num">
               {t("lib.songCount", { n: shownSongs.length })}{totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}
@@ -816,6 +1134,14 @@ export function LibraryView({
         </div>
         {allSongs.length > 0 && (
           <div className="lib-head__actions">
+            {mode === "artists" && !SERVER_MODE && (
+              <Button disabled={offline || artistSync?.state === "running"} onClick={triggerArtistSync}>
+                <Icon name="refresh" size={18} />{" "}
+                {artistSync?.state === "running"
+                  ? t("lib.syncingArtistPhotos", { done: artistSync.processed, total: artistSync.total })
+                  : t("lib.syncArtistPhotos")}
+              </Button>
+            )}
             <Button variant="primary" disabled={playTarget.length === 0} onClick={playAll}>
               <Icon name="play" size={18} /> {t("lib.playAll")}
             </Button>
@@ -834,6 +1160,7 @@ export function LibraryView({
             value={mode}
             options={[
               { value: "albums", label: t("lib.tabAlbums") },
+              { value: "artists", label: t("lib.tabArtists") },
               { value: "songs", label: t("lib.tabSongs") },
               { value: "favorites", label: t("lib.tabFavorites") },
               { value: "playlists", label: t("lib.tabPlaylists") },
@@ -846,7 +1173,13 @@ export function LibraryView({
                 label={t("lib.searchLabel")}
                 hideLabel
                 type="search"
-                placeholder={t(mode === "albums" ? "lib.searchPlaceholder" : "lib.searchSongsPlaceholder")}
+                placeholder={t(
+                  mode === "albums"
+                    ? "lib.searchPlaceholder"
+                    : mode === "artists"
+                      ? "lib.searchArtistsPlaceholder"
+                      : "lib.searchSongsPlaceholder",
+                )}
                 value={query}
                 onChange={(e) => setQuery(e.currentTarget.value)}
                 maxLength={200}
@@ -854,6 +1187,62 @@ export function LibraryView({
             </div>
           )}
         </div>
+      )}
+
+      {mode === "artists" && (
+        <>
+          {artistSync?.state === "running" && artistSync.current && (
+            <p className="lib-artist-sync-status" role="status">
+              {t("lib.syncingArtistPhotos", { done: artistSync.processed, total: artistSync.total })} · {artistSync.current}
+            </p>
+          )}
+          {songs.state === "loading" && <p className="muted">{t("lib.loading")}</p>}
+          {songs.state === "error" && (
+            <p className="error" role="alert">{engine(songs.message)} <Button variant="ghost" onClick={() => void load()}>{t("lib.retry")}</Button></p>
+          )}
+          {songs.state === "ok" && artists.length === 0 && <p className="muted">{t(offline ? "lib.emptyOffline" : "lib.empty")}</p>}
+          {artists.length > 0 && shownArtists.length === 0 && (
+            <p className="muted">{t("lib.noArtistsMatch", { q: query.trim() })} <Button variant="ghost" onClick={() => setQuery("")}>{t("lib.clear")}</Button></p>
+          )}
+          {shownArtists.length > 0 && (
+            <ul className="lib-list">
+              {shownArtists.map((artist) => {
+                const targetKey = `artist:${artist.artist_key}`;
+                const menuOpen = menu?.targetKey === targetKey;
+                const artistLabel = t("lib.moreArtist", { artist: artist.display_name });
+                const getItems = () => buildArtistItems(artist);
+                return (
+                  <li
+                    key={artist.artist_key}
+                    className="lib-artist-row"
+                    data-menu-open={menuOpen || undefined}
+                    onContextMenu={(e) => openContextMenu(e, targetKey, artistLabel, getItems())}
+                  >
+                    <Button variant="row" onClick={() => { setMenu(null); setOpenArtistKey(artist.artist_key); }}>
+                      <ArtistAvatar artist={artist} size="sm" />
+                      <span className="album-row__text">
+                        <span className="album-row__title">{artist.display_name}</span>
+                        <span className="muted num">
+                          {t("lib.artistMeta", { albums: artist.album_count, songs: artist.song_count })}
+                        </span>
+                      </span>
+                      <span className="row-chevron" aria-hidden="true"><Icon name="chevronRight" size={18} /></span>
+                    </Button>
+                    <span className="lib-track__actions">
+                      <IconButton
+                        icon="moreVertical"
+                        label={artistLabel}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        onClick={(e) => toggleButtonMenu(e, targetKey, artistLabel, getItems())}
+                      />
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
       )}
 
       {mode === "albums" && (

@@ -4,7 +4,7 @@ import re
 import sqlite3
 import threading
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Set, List, Dict, Any, Tuple
 from . import config, utils
@@ -162,12 +162,67 @@ def _migrate_tracks_add_disc_number(db_path: Path) -> None:
             conn.execute("ROLLBACK")
             raise
 
+ARTIST_IMAGE_STATUSES = frozenset({"pending", "matched", "not_found", "error", "manual"})
+
+_ARTISTS_DDL = """
+    CREATE TABLE IF NOT EXISTS artists (
+        artist_key TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        image_path TEXT,
+        image_source TEXT,
+        external_id TEXT,
+        image_status TEXT NOT NULL DEFAULT 'pending',
+        image_sha256 TEXT,
+        fetched_at TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+"""
+
+_ARTISTS_COLUMNS = (
+    ("display_name", "TEXT NOT NULL DEFAULT ''"),
+    ("image_path", "TEXT"),
+    ("image_source", "TEXT"),
+    ("external_id", "TEXT"),
+    ("image_status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("image_sha256", "TEXT"),
+    ("fetched_at", "TIMESTAMP"),
+    ("updated_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+)
+
+_ENSURE_ARTIST = """
+    INSERT INTO artists (artist_key, display_name, image_status, updated_at)
+    VALUES (?, ?, 'pending', CURRENT_TIMESTAMP)
+    ON CONFLICT(artist_key) DO NOTHING
+"""
+
+
 def _migrate_tracks_add_duration(db_path: Path) -> None:
     """v2 -> v3: cache audio duration in tracks so Library doesn't re-open every .m4a file."""
     with closing(sqlite3.connect(str(db_path))) as conn, conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(tracks)")}
         if columns and "duration" not in columns:
             conn.execute("ALTER TABLE tracks ADD COLUMN duration REAL")
+
+
+def _migrate_add_artists_table(db_path: Path) -> None:
+    """v3 -> v4 (additive, idempotent): add artists table and backfill from existing albums."""
+    with closing(sqlite3.connect(str(db_path))) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(_ARTISTS_DDL)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(artists)")}
+        for col_name, col_def in _ARTISTS_COLUMNS:
+            if col_name not in columns:
+                conn.execute(f"ALTER TABLE artists ADD COLUMN {col_name} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_artists_image_status ON artists(image_status)")
+        has_albums = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'albums'"
+        ).fetchone()
+        if has_albums:
+            rows = conn.execute(
+                "SELECT DISTINCT artist FROM albums WHERE artist IS NOT NULL AND TRIM(artist) != ''"
+            ).fetchall()
+            for row in rows:
+                ensure_artist(row["artist"], conn=conn)
 
 
 def init_db():
@@ -198,6 +253,144 @@ def _create_schema(db_path: Path) -> None:
             )
         """)
         conn.execute(_TRACKS_DDL.format(name="tracks"))
+    _migrate_add_artists_table(db_path)
+
+
+def ensure_artist(artist_name: str, conn: Optional[sqlite3.Connection] = None) -> str:
+    """Ensures an artist row exists for artist_name and returns its deterministic artist_key."""
+    key = utils.artist_key(artist_name)
+    display = utils.canonical_artist_name(artist_name)
+    own_conn = conn is None
+    if own_conn:
+        init_db()
+        conn = get_connection()
+    try:
+        conn.execute(_ENSURE_ARTIST, (key, display))
+        if own_conn:
+            conn.commit()
+        return key
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def sync_artists_from_albums(conn: Optional[sqlite3.Connection] = None) -> int:
+    """Backfills missing rows in artists from distinct album artists. Returns count inserted."""
+    own_conn = conn is None
+    if own_conn:
+        init_db()
+        conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT artist FROM albums WHERE artist IS NOT NULL AND TRIM(artist) != ''"
+        ).fetchall()
+        inserted = 0
+        for row in rows:
+            artist_name = row["artist"] if isinstance(row, sqlite3.Row) else row[0]
+            key = utils.artist_key(artist_name)
+            display = utils.canonical_artist_name(artist_name)
+            cur = conn.execute(_ENSURE_ARTIST, (key, display))
+            if cur.rowcount and cur.rowcount > 0:
+                inserted += 1
+        if own_conn:
+            conn.commit()
+        return inserted
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def get_all_artists() -> List[Dict[str, Any]]:
+    """Returns all artist metadata records ordered by display name."""
+    init_db()
+    with closing(get_connection()) as conn:
+        rows = conn.execute(
+            """
+            SELECT artist_key, display_name, image_path, image_source, external_id,
+                   image_status, image_sha256, fetched_at, updated_at
+            FROM artists
+            ORDER BY LOWER(display_name), artist_key
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_artist(artist_key: str) -> Optional[Dict[str, Any]]:
+    """Returns a single artist metadata record by artist_key, or None."""
+    init_db()
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            """
+            SELECT artist_key, display_name, image_path, image_source, external_id,
+                   image_status, image_sha256, fetched_at, updated_at
+            FROM artists
+            WHERE artist_key = ?
+            """,
+            (artist_key,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+
+def update_artist_image(
+    artist_key: str,
+    *,
+    display_name: Optional[str] = None,
+    image_path: Optional[str] = None,
+    image_source: Optional[str] = None,
+    external_id: Optional[str] = None,
+    image_status: str = "matched",
+    image_sha256: Optional[str] = None,
+    fetched_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Upserts artist photo metadata and returns the updated record."""
+    if image_status not in ARTIST_IMAGE_STATUSES:
+        raise ValueError(f"Unsupported artist image status: {image_status!r}")
+    init_db()
+    stamp = fetched_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    resolved_display = (display_name or "").strip() or artist_key
+    with closing(get_connection()) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO artists (
+                artist_key, display_name, image_path, image_source, external_id,
+                image_status, image_sha256, fetched_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(artist_key) DO UPDATE SET
+                display_name = CASE
+                    WHEN artists.display_name IS NOT NULL AND TRIM(artists.display_name) != ''
+                        THEN artists.display_name
+                    ELSE excluded.display_name
+                END,
+                image_path = excluded.image_path,
+                image_source = excluded.image_source,
+                external_id = excluded.external_id,
+                image_status = excluded.image_status,
+                image_sha256 = excluded.image_sha256,
+                fetched_at = excluded.fetched_at,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (
+                artist_key,
+                resolved_display,
+                image_path,
+                image_source,
+                external_id,
+                image_status,
+                image_sha256,
+                stamp,
+            ),
+        )
+        row = conn.execute(
+            """
+            SELECT artist_key, display_name, image_path, image_source, external_id,
+                   image_status, image_sha256, fetched_at, updated_at
+            FROM artists
+            WHERE artist_key = ?
+            """,
+            (artist_key,),
+        ).fetchone()
+        return dict(row)
 
 def record_download(
     collection_id: int,
@@ -216,6 +409,7 @@ def record_download(
     init_db()
     with closing(get_connection()) as conn, conn:
         conn.execute(_UPSERT_ALBUM, (collection_id, artist, album, track_count, year, str(folder_path)))
+        ensure_artist(artist, conn=conn)
         norm_dir = _norm_path(str(folder_path))
         others = conn.execute(
             "SELECT collection_id, folder_path FROM albums WHERE collection_id != ? AND folder_path IS NOT NULL AND folder_path != ''",
@@ -392,6 +586,7 @@ def sync_from_disk():
                             folder_to_cid[norm_folder] = cid
 
                         cursor.execute(_UPSERT_ALBUM, (cid, album_artist, album, total_tracks, year, str(m4a_file.parent)))
+                        ensure_artist(album_artist, conn=conn)
                         length = getattr(getattr(audio, "info", None), "length", None)
                         dur = round(float(length), 1) if length else None
                         cursor.execute(_UPSERT_TRACK, (cid, disc_number, track_number, title, str(m4a_file), dur))
@@ -399,6 +594,7 @@ def sync_from_disk():
                         existing_paths.add(norm_path)
                     except Exception:
                         continue
+            sync_artists_from_albums(conn)
 
 def find_tracks_in_other_albums(
     artist: str,

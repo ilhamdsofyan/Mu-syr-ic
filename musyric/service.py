@@ -13,7 +13,11 @@ from .itunes_client import (
 )
 
 DURATION_TOLERANCE_S = 3
-_LAZY_ATTRS = frozenset({"requests", "fetch_lyrics", "embed_metadata", "search_track", "download_audio", "SearchError"})
+_LAZY_ATTRS = frozenset({
+    "requests", "fetch_lyrics", "embed_metadata",
+    "search_track", "download_audio", "SearchError",
+    "classify_youtube_error", "last_download_error",
+})
 
 
 def __getattr__(name: str) -> Any:
@@ -29,9 +33,9 @@ def __getattr__(name: str) -> Any:
         from .metadata import embed_metadata as _embed_metadata
         globals()["embed_metadata"] = _embed_metadata
         return _embed_metadata
-    if name in ("search_track", "download_audio", "SearchError"):
+    if name in ("search_track", "download_audio", "SearchError", "classify_youtube_error", "last_download_error"):
         from . import youtube_client as _yt
-        for attr in ("search_track", "download_audio", "SearchError"):
+        for attr in ("search_track", "download_audio", "SearchError", "classify_youtube_error", "last_download_error"):
             globals().setdefault(attr, getattr(_yt, attr))
         return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -57,6 +61,21 @@ DELETE_FILE_IN_USE = "Could not delete the file because it is currently in use. 
 DELETE_ALBUM_BUSY = "Wait for this album's download to finish before deleting it."
 TRACK_NOT_IN_LIBRARY = "That track is not in your library."
 ALBUM_NOT_IN_LIBRARY = "That album is not in your library."
+ARTIST_NOT_IN_LIBRARY = "That artist is not in your library."
+DOWNLOAD_RATE_LIMITED = "YouTube is temporarily limiting requests from this connection. Wait 10-30 minutes or switch networks, then try again."
+DOWNLOAD_BOT_CHECK = "YouTube asked for verification on this connection. Try again later, switch networks, or enable YouTube session in Settings."
+DOWNLOAD_COOKIE_LOCK = "Could not read your browser session. Close Chrome/Edge briefly and try again, or switch to Firefox in Settings."
+DOWNLOAD_FAILED_GENERIC = "Could not download this song right now. The video may be unavailable or your connection dropped. Try again."
+
+
+def _friendly_download_error(kind: Optional[str]) -> str:
+    if kind == "rate_limit":
+        return DOWNLOAD_RATE_LIMITED
+    if kind == "bot_check":
+        return DOWNLOAD_BOT_CHECK
+    if kind == "cookie_lock":
+        return DOWNLOAD_COOKIE_LOCK
+    return DOWNLOAD_FAILED_GENERIC
 
 
 def _audio_seconds(path: Path) -> Optional[float]:
@@ -144,7 +163,11 @@ def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallbac
         try:
             match = search_fn(layout.album.artist, track.title, expected_duration_s=duration_s)
         except search_err_cls as err:
-            on_stage("failed", f"YouTube search failed: {_short_reason(err)}")
+            kind = _lazy("classify_youtube_error")(err)
+            if kind in ("rate_limit", "bot_check", "cookie_lock"):
+                on_stage("failed", _friendly_download_error(kind))
+            else:
+                on_stage("failed", f"YouTube search failed: {_short_reason(err)}")
             return "failed"
         if match is None:
             on_stage("not_found", "YouTube search returned no results for this title.")
@@ -166,7 +189,8 @@ def download_track(layout: AlbumLayout, track: TrackInfo, on_stage: StageCallbac
         dl_kwargs["on_progress"] = on_progress
     dl_fn = _lazy("download_audio")
     if not dl_fn(url, partial_path, **dl_kwargs) or not partial_path.is_file():
-        on_stage("failed", "Download failed. YouTube may be asking for sign-in cookies; see the log.")
+        kind = _lazy("last_download_error")()
+        on_stage("failed", _friendly_download_error(kind))
         return "failed"
     try:
         os.replace(partial_path, file_path)
@@ -281,7 +305,17 @@ def list_tracks(album: AlbumInfo) -> Optional[List[Dict[str, Any]]]:
 
 def settings_dict() -> Dict[str, Any]:
     s = config.load_settings()
-    return {"music_dir": str(s.music_dir), "quality": s.quality, "qualities": list(config.QUALITIES)}
+    cookie_info = config.cookies_file_status()
+    return {
+        "music_dir": str(s.music_dir),
+        "artist_images_dir": str(config.artist_images_dir()),
+        "quality": s.quality,
+        "qualities": list(config.QUALITIES),
+        "cookies_browser": s.cookies_browser,
+        "cookies_browsers": list(config.COOKIES_BROWSERS),
+        "has_cookies_file": cookie_info["has_cookies_file"],
+        "cookies_file_source": cookie_info["cookies_file_source"],
+    }
 
 
 def _path_in_music_dir(path: Path, root: Optional[Path] = None) -> bool:
@@ -344,13 +378,43 @@ def _validate_remote_track_path(raw_path: str, raw_root: Path) -> Path:
     return resolved
 
 
+def _artist_payload(
+    key: str,
+    display_name: str,
+    record: Optional[Dict[str, Any]],
+    *,
+    album_count: int = 0,
+    song_count: int = 0,
+    fallback_cover: Optional[str] = None,
+) -> Dict[str, Any]:
+    raw_image = record.get("image_path") if record else None
+    valid_image = raw_image if isinstance(raw_image, str) and raw_image and Path(raw_image).is_file() else None
+    status = str(record.get("image_status") or "pending") if record else "pending"
+    return {
+        "artist_key": key,
+        "display_name": (record.get("display_name") if record else None) or display_name,
+        "image_path": valid_image,
+        "image_status": status,
+        "image_source": record.get("image_source") if record else None,
+        "external_id": record.get("external_id") if record else None,
+        "image_sha256": record.get("image_sha256") if record else None,
+        "fetched_at": record.get("fetched_at") if record else None,
+        "updated_at": record.get("updated_at") if record else None,
+        "album_count": album_count,
+        "song_count": song_count,
+        "fallback_cover": fallback_cover,
+    }
+
+
 def library_snapshot(sync: bool = True) -> Dict[str, Any]:
-    """Albums and all playable tracks inside the active music folder, fetched in one sync + query pass."""
+    """Albums, artists and all playable tracks inside the active music folder."""
     if sync:
         db.sync_from_disk()
+    db.sync_artists_from_albums()
     root = config.get_output_dir().resolve()
     entries = db.get_all_history(sync=False)
     rows = db.get_all_tracks()
+    artist_records = {r["artist_key"]: r for r in db.get_all_artists()}
     use_remote = config.remote_media_enabled()
     remote_map = config.load_remote_media() if use_remote else {}
 
@@ -358,6 +422,7 @@ def library_snapshot(sync: bool = True) -> Dict[str, Any]:
     backfill: List[tuple[float, str]] = []
     counts_by_cid: Dict[int, int] = {}
     songs: List[Dict[str, Any]] = []
+    artist_stats: Dict[str, Dict[str, Any]] = {}
 
     for r in rows:
         path = Path(r["file_path"])
@@ -388,9 +453,12 @@ def library_snapshot(sync: bool = True) -> Dict[str, Any]:
             raw_size = meta.get("size_bytes")
             if isinstance(raw_size, (int, float)) and raw_size > 0:
                 size_bytes = int(raw_size)
+        akey = utils.artist_key(r["artist"])
+        cover_str = str(cover) if has_cover else None
         songs.append({
             "collection_id": cid,
             "artist": r["artist"],
+            "artist_key": akey,
             "album": r["album"],
             "year": (str(r["year"])[:4] or None) if r["year"] else None,
             "duration": duration,
@@ -398,20 +466,159 @@ def library_snapshot(sync: bool = True) -> Dict[str, Any]:
             "track": r["track_number"],
             "title": r["title"],
             "path": str(path),
-            "cover": str(cover) if has_cover else None,
+            "cover": cover_str,
             "has_lyrics": has_lyrics,
             "size_bytes": size_bytes,
         })
+        stat = artist_stats.get(akey)
+        if stat is None:
+            stat = {
+                "display_name": utils.canonical_artist_name(r["artist"]),
+                "album_ids": set(),
+                "song_count": 0,
+                "fallback_cover": None,
+            }
+            artist_stats[akey] = stat
+        stat["album_ids"].add(cid)
+        stat["song_count"] += 1
+        if stat["fallback_cover"] is None and cover_str is not None:
+            stat["fallback_cover"] = cover_str
 
     if backfill:
         db.update_track_durations(backfill)
 
     albums = [
-        {**entry, "downloaded_tracks": counts_by_cid[entry["collection_id"]]}
+        {
+            **entry,
+            "artist_key": utils.artist_key(entry["artist"]),
+            "downloaded_tracks": counts_by_cid[entry["collection_id"]],
+        }
         for entry in entries
         if counts_by_cid.get(entry["collection_id"], 0) > 0
     ]
-    return {"albums": albums, "songs": songs}
+
+    artists = [
+        _artist_payload(
+            akey,
+            stat["display_name"],
+            artist_records.get(akey),
+            album_count=len(stat["album_ids"]),
+            song_count=stat["song_count"],
+            fallback_cover=stat["fallback_cover"],
+        )
+        for akey, stat in artist_stats.items()
+    ]
+    artists.sort(key=lambda a: (a["display_name"].casefold(), a["artist_key"]))
+    return {"albums": albums, "songs": songs, "artists": artists}
+
+
+def list_artists_for_sync(*, force: bool = False, limit: int = 100) -> List[Dict[str, Any]]:
+    """Returns a bounded list of active library artists that need photo sync."""
+    from . import artist_image_client
+
+    db.sync_artists_from_albums()
+    entries = db.get_all_history(sync=False)
+    records = {r["artist_key"]: r for r in db.get_all_artists()}
+
+    albums_by_key: Dict[str, List[str]] = {}
+    display_by_key: Dict[str, str] = {}
+    for entry in entries:
+        artist_name = entry.get("artist") or ""
+        if not artist_name.strip():
+            continue
+        akey = utils.artist_key(artist_name)
+        albums_by_key.setdefault(akey, [])
+        album_title = entry.get("album")
+        if isinstance(album_title, str) and album_title.strip():
+            albums_by_key[akey].append(album_title.strip())
+        display_by_key.setdefault(akey, utils.canonical_artist_name(artist_name))
+
+    targets: List[Dict[str, Any]] = []
+    for akey in sorted(albums_by_key.keys(), key=lambda k: display_by_key[k].casefold()):
+        record = records.get(akey)
+        if not artist_image_client.should_fetch_artist(record, force=force):
+            continue
+        targets.append({
+            "artist_key": akey,
+            "display_name": (record.get("display_name") if record else None) or display_by_key[akey],
+            "known_albums": albums_by_key[akey],
+            "external_id": record.get("external_id") if record else None,
+        })
+        if len(targets) >= max(1, limit):
+            break
+    return targets
+
+
+def sync_artist_image_one(
+    artist_key: str,
+    *,
+    force: bool = False,
+    exclude_current: bool = False,
+) -> Dict[str, Any]:
+    """Fetches and persists the local portrait for a single library artist."""
+    from . import artist_image_client
+
+    record = db.get_artist(artist_key)
+    if record is None:
+        db.sync_artists_from_albums()
+        record = db.get_artist(artist_key)
+    if record is None:
+        raise ValueError(ARTIST_NOT_IN_LIBRARY)
+
+    entries = db.get_all_history(sync=False)
+    known_albums = [
+        str(e["album"]).strip()
+        for e in entries
+        if utils.artist_key(e.get("artist") or "") == artist_key and isinstance(e.get("album"), str) and e["album"].strip()
+    ]
+    exclude_ids = {str(record["external_id"])} if (exclude_current and record.get("external_id")) else set()
+    dest_dir = config.artist_images_dir()
+    existing_image = record.get("image_path")
+    has_existing_file = isinstance(existing_image, str) and existing_image and Path(existing_image).is_file()
+
+    try:
+        result = artist_image_client.fetch_artist_image(
+            artist_key,
+            record["display_name"],
+            dest_dir,
+            known_albums=known_albums,
+            exclude_ids=exclude_ids,
+        )
+        if result.status == "not_found" and exclude_ids:
+            # If the artist only has one match on Deezer, keep it rather than wiping a valid photo.
+            result = artist_image_client.fetch_artist_image(
+                artist_key,
+                record["display_name"],
+                dest_dir,
+                known_albums=known_albums,
+                exclude_ids=(),
+            )
+    except artist_image_client.ArtistImageNetworkError:
+        if not (record.get("image_status") == "matched" and has_existing_file):
+            db.update_artist_image(
+                artist_key,
+                display_name=record["display_name"],
+                image_path=existing_image if has_existing_file else None,
+                image_source=artist_image_client.PROVIDER_NAME,
+                external_id=record.get("external_id"),
+                image_status="error",
+                image_sha256=record.get("image_sha256") if has_existing_file else None,
+            )
+        raise
+
+    if result.status == "error" and has_existing_file and not force:
+        return _artist_payload(artist_key, record["display_name"], record)
+
+    updated = db.update_artist_image(
+        artist_key,
+        display_name=record["display_name"],
+        image_path=result.image_path if result.status == "matched" else (existing_image if (result.status == "error" and has_existing_file) else None),
+        image_source=result.image_source,
+        external_id=result.external_id,
+        image_status=result.status if result.status in db.ARTIST_IMAGE_STATUSES else "error",
+        image_sha256=result.image_sha256 if result.status == "matched" else (record.get("image_sha256") if (result.status == "error" and has_existing_file) else None),
+    )
+    return _artist_payload(artist_key, record["display_name"], updated)
 
 
 def library_albums() -> List[Dict[str, Any]]:

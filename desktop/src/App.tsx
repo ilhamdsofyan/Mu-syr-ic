@@ -25,7 +25,7 @@ import { hapticTap, IS_ANDROID, minimizeApp, onAndroidBack } from "./lib/nativeA
 import { PlaylistProvider } from "./lib/playlists";
 import { isOfflineMode, onOfflineModeChange } from "./lib/remote";
 import { ServerGate } from "./features/account/ServerGate";
-import { isLibrarySnapshot, isObject, isQueueJob, isSettings, listOf, type Album, type DownloadSummary, type QueueJob, type Settings, type SyncProgressEvent } from "./lib/types";
+import { isLibrarySnapshot, isObject, isQueueJob, isSettings, listOf, type Album, type ArtistSyncEvent, type DownloadSummary, type LibraryArtist, type QueueJob, type Settings, type SyncProgressEvent } from "./lib/types";
 import "./App.css";
 
 type Engine = "starting" | "ready" | "stopped";
@@ -100,6 +100,9 @@ function Shell() {
   const [libraryVisited, setLibraryVisited] = useState<boolean>(() => SERVER_MODE && isOfflineMode());
   const [libraryQuery, setLibraryQuery] = useState("");
   const [libraryOpenAlbumId, setLibraryOpenAlbumId] = useState<number | null>(null);
+  const [libraryOpenArtistKey, setLibraryOpenArtistKey] = useState<string | null>(null);
+  const [artistSync, setArtistSync] = useState<ArtistSyncEvent | null>(null);
+  const [artistPatches, setArtistPatches] = useState<ReadonlyMap<string, LibraryArtist>>(new Map());
   const [jobs, setJobs] = useState<QueueJob[]>([]);
   const [progress, setProgress] = useState<ReadonlyMap<string, TrackProgress>>(new Map());
   const [activeTracks, setActiveTracks] = useState<ReadonlyMap<number, ActiveTrackSnapshot>>(new Map());
@@ -126,6 +129,7 @@ function Shell() {
   jobsRef.current = jobs;
   const finishedRef = useRef<(s: DownloadSummary) => void>(() => undefined);
   const stoppedRef = useRef<() => void>(() => undefined);
+  const artistSyncRef = useRef<(e: ArtistSyncEvent) => void>(() => undefined);
   const [touring, setTouring] = useState(() => !(SERVER_MODE && isOfflineMode()) && !walkthroughSeen());
 
   useEffect(() => {
@@ -194,6 +198,14 @@ function Shell() {
       onQueue: setJobs,
       onSettings: setSettings,
       onSyncProgress: setSyncProgress,
+      onArtistSync: (e) => artistSyncRef.current(e),
+      onArtistImageUpdated: (artist) => {
+        setArtistPatches((prev) => {
+          const next = new Map(prev);
+          next.set(artist.artist_key, artist);
+          return next;
+        });
+      },
       onStopped: () => {
         setEngine("stopped");
         stoppedRef.current();
@@ -285,6 +297,20 @@ function Shell() {
     });
   };
   stoppedRef.current = () => notify({ message: t("toast.engineStopped"), tone: "error", key: "engine" });
+  artistSyncRef.current = (e) => {
+    if (e.state === "running") {
+      setArtistSync(e);
+      return;
+    }
+    setArtistSync(null);
+    if (e.state === "offline" || e.offline) {
+      notify({ message: t("lib.artistPhotoOffline"), tone: "info", key: "artist-sync" });
+    } else if (e.state === "done" && e.total > 0) {
+      notify({ message: t("lib.artistPhotoSynced", { matched: e.matched }), tone: "success", key: "artist-sync" });
+    } else if (e.state === "done" && e.total === 0) {
+      notify({ message: t("lib.artistPhotoUpToDate"), tone: "info", key: "artist-sync" });
+    }
+  };
 
   const toggleNowPlaying = () => setView((v) => (v === "nowplaying" ? lastTab : "nowplaying"));
 
@@ -457,6 +483,10 @@ function Shell() {
                   onQueryChange={setLibraryQuery}
                   initialOpenAlbumId={libraryOpenAlbumId}
                   onOpenAlbumChange={setLibraryOpenAlbumId}
+                  initialOpenArtistKey={libraryOpenArtistKey}
+                  onOpenArtistChange={setLibraryOpenArtistKey}
+                  artistSync={artistSync}
+                  artistPatches={artistPatches}
                   onLibraryChanged={handleLibraryChanged}
                   onStorageMeasured={setStorageUsage}
                   onPlayed={() => setView("nowplaying")}

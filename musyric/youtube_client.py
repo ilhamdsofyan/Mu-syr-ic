@@ -1,5 +1,6 @@
 import re
 import shutil
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -7,6 +8,44 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
 from . import config
+
+_dl_state = threading.local()
+_RATE_LIMIT_MARKERS = ("http error 429", "too many requests", "status code 429", "error 429")
+_BOT_CHECK_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "use --cookies",
+    "use --cookies-from-browser",
+    "login required",
+)
+_COOKIE_LOCK_MARKERS = (
+    "could not copy chrome cookie database",
+    "could not copy edge cookie database",
+    "failed to decrypt with dpapi",
+    "cookie database",
+    "cookies database",
+)
+
+
+def classify_youtube_error(err: Any) -> Optional[str]:
+    """Classifies a yt-dlp error into 'rate_limit', 'bot_check', 'cookie_lock', or None."""
+    text = str(err or "").lower()
+    if any(marker in text for marker in _COOKIE_LOCK_MARKERS):
+        return "cookie_lock"
+    if any(marker in text for marker in _RATE_LIMIT_MARKERS):
+        return "rate_limit"
+    if any(marker in text for marker in _BOT_CHECK_MARKERS):
+        return "bot_check"
+    return None
+
+
+def _set_last_download_error(kind: Optional[str]) -> None:
+    _dl_state.last_error = kind
+
+
+def last_download_error() -> Optional[str]:
+    """Returns the classified failure reason of the last download_audio() call on this thread."""
+    return getattr(_dl_state, "last_error", None)
 
 
 def _load_yt_dlp() -> Any:
@@ -224,10 +263,14 @@ def _search_music(ydl: Any, artist: str, track: str, expected_duration_s: Option
     fuzz_mod = globals().get("fuzz") or _load_fuzz()
     entries.sort(key=lambda e: fuzz_mod.token_set_ratio(norm_track, normalize_text(e.get('title') or '')), reverse=True)
     scored: List[Tuple[float, Dict[str, Any]]] = []
-    for e in entries[:MUSIC_RESOLVE_LIMIT]:
+    for idx, e in enumerate(entries[:MUSIC_RESOLVE_LIMIT]):
+        if idx > 0:
+            time.sleep(0.35)  # avoid hammering YouTube with back-to-back lookups
         try:
             full = ydl.extract_info(f"https://www.youtube.com/watch?v={e['id']}", download=False, process=False)
-        except Exception:
+        except Exception as err:
+            if classify_youtube_error(err) in ("rate_limit", "bot_check", "cookie_lock"):
+                raise SearchError(str(err)) from err
             continue  # one unplayable hit must not sink the others
         if not full:
             continue
@@ -275,6 +318,8 @@ def search_track(artist: str, track: str, expected_duration_s: Optional[int] = N
         try:
             all_scored.extend(_search_music(ydl, artist, track, expected_duration_s))
         except Exception as e:
+            if classify_youtube_error(e) in ("rate_limit", "bot_check", "cookie_lock"):
+                raise SearchError(str(e)) from e
             errors.append(e)
         best = _best_match(all_scored, expected_duration_s)
         if best and best.confident:
@@ -284,6 +329,8 @@ def search_track(artist: str, track: str, expected_duration_s: Optional[int] = N
             try:
                 info = ydl.extract_info(q, download=False)
             except Exception as e:
+                if classify_youtube_error(e) in ("rate_limit", "bot_check", "cookie_lock"):
+                    raise SearchError(str(e)) from e
                 errors.append(e)
                 continue
             entries = [e for e in (info or {}).get('entries') or [] if e]
@@ -390,26 +437,37 @@ def download_audio(
     matches that are longer than the album version (a music video with an intro). If SponsorBlock
     cannot be reached, the download goes ahead untrimmed."""
     max_attempts = 3
+    _set_last_download_error(None)
     hooks = [_build_progress_hook(on_progress)] if on_progress is not None else None
     for attempt in range(max_attempts):
         ydl_opts = _download_opts(output_path, trim_offtopic, progress_hooks=hooks)
         yt_dlp_mod = globals().get("yt_dlp") or _load_yt_dlp()
-    with yt_dlp_mod.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp_mod.YoutubeDL(ydl_opts) as ydl:
             try:
                 ydl.download([url])
+                _set_last_download_error(None)
                 return True
             except Exception as e:
                 print(f"Download attempt {attempt + 1} failed: {e}")
                 err_lower = str(e).lower()
                 if trim_offtopic and "sponsorblock" in err_lower:
                     trim_offtopic = False  # the trim is optional; never lose the song over it
-                if "sign in to confirm" in err_lower or "not a bot" in err_lower:
+                kind = classify_youtube_error(e)
+                if kind == "cookie_lock":
+                    _set_last_download_error("cookie_lock")
+                    return False
+                if kind == "rate_limit":
+                    _set_last_download_error("rate_limit")
+                    return False
+                if kind == "bot_check":
+                    _set_last_download_error("bot_check")
                     print(
                         "YouTube requires authentication cookies. "
                         f"Place a Netscape cookies.txt at {config.data_dir() / 'cookies.txt'} "
                         "or set MUSYRIC_COOKIES / MUSYRIC_COOKIES_BROWSER."
                     )
                     return False
+                _set_last_download_error("generic")
                 if attempt < max_attempts - 1:
                     time.sleep(2 ** (attempt + 1))  # 2s, 4s, 8s backoff
 

@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
-  isDownloadSummary, isObject, isQueueJob, isSettings, isTrackEvent, listOf,
-  type DownloadSummary, type QueueJob, type Settings, type SyncProgressEvent, type TrackEvent,
+  isArtistSyncEvent, isDownloadSummary, isLibraryArtist, isObject, isQueueJob, isSettings, isTrackEvent, listOf,
+  type ArtistSyncEvent, type DownloadSummary, type LibraryArtist, type QueueJob, type Settings, type SyncProgressEvent, type TrackEvent,
 } from "./types";
 
 // Talks to the Python sidecar through the Rust shell: requests go out with `sidecar_send`,
@@ -17,6 +17,8 @@ export type SidecarListeners = {
   onSettings: (settings: Settings) => void;
   onStopped: () => void;
   onSyncProgress?: (event: SyncProgressEvent | null) => void;
+  onArtistSync?: (event: ArtistSyncEvent) => void;
+  onArtistImageUpdated?: (artist: LibraryArtist) => void;
 };
 
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -48,6 +50,8 @@ function handleLine(line: string): void {
   if (message.event === "download_finished" && isDownloadSummary(message.data)) listeners?.onFinished(message.data);
   if (message.event === "queue" && listOf(isQueueJob)(message.data)) listeners?.onQueue(message.data);
   if (message.event === "settings" && isSettings(message.data)) listeners?.onSettings(message.data);
+  if (message.event === "artist_sync" && isArtistSyncEvent(message.data)) listeners?.onArtistSync?.(message.data);
+  if (message.event === "artist_image_updated" && isLibraryArtist(message.data)) listeners?.onArtistImageUpdated?.(message.data);
 }
 
 function failAll(reason: string): void {

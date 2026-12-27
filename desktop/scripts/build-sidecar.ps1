@@ -32,6 +32,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
     --hidden-import musyric.metadata `
     --hidden-import musyric.youtube_client `
     --hidden-import musyric.lyrics_client `
+    --hidden-import musyric.artist_image_client `
     --workpath $work --specpath (Join-Path $desktop "sidecar") --distpath $out `
     (Join-Path $desktop "sidecar\entry.py")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }

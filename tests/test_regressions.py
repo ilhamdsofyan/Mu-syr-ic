@@ -1224,6 +1224,147 @@ class SidecarLazyImportTests(unittest.TestCase):
                 self.assertTrue(ok)
                 fake_ydl.download.assert_called_once_with([match.url])
 
+    def test_download_audio_retries_on_transient_failure(self):
+        from unittest.mock import MagicMock
+        from musyric import youtube_client
+
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value = fake_ydl
+        fake_ydl.__exit__.return_value = False
+        fake_ydl.download.side_effect = [RuntimeError("temporary error"), None]
+        fake_yt_dlp = MagicMock()
+        fake_yt_dlp.YoutubeDL.return_value = fake_ydl
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(youtube_client, "yt_dlp", fake_yt_dlp), \
+                mock.patch.object(youtube_client.time, "sleep") as sleep_mock:
+            ok = youtube_client.download_audio("https://www.youtube.com/watch?v=abc123", Path(tmp) / "01 - Test.m4a")
+            self.assertTrue(ok)
+            self.assertEqual(fake_ydl.download.call_count, 2)
+            sleep_mock.assert_called_once_with(2)
+
+    def test_youtube_error_classification_and_fail_fast(self):
+        from unittest.mock import MagicMock
+        from musyric import service, youtube_client
+
+        self.assertEqual(youtube_client.classify_youtube_error("HTTP Error 429: Too Many Requests"), "rate_limit")
+        self.assertEqual(youtube_client.classify_youtube_error("Sign in to confirm you're not a bot"), "bot_check")
+        self.assertIsNone(youtube_client.classify_youtube_error("Video unavailable"))
+
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value = fake_ydl
+        fake_ydl.__exit__.return_value = False
+        fake_yt_dlp = MagicMock()
+        fake_yt_dlp.YoutubeDL.return_value = fake_ydl
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(youtube_client, "yt_dlp", fake_yt_dlp), \
+                mock.patch.object(youtube_client.time, "sleep") as sleep_mock:
+            fake_ydl.download.side_effect = RuntimeError("HTTP Error 429: Too Many Requests")
+            self.assertFalse(youtube_client.download_audio("https://www.youtube.com/watch?v=abc", Path(tmp) / "a.m4a"))
+            self.assertEqual(youtube_client.last_download_error(), "rate_limit")
+            self.assertEqual(fake_ydl.download.call_count, 1)
+            sleep_mock.assert_not_called()
+
+            fake_ydl.download.reset_mock()
+            fake_ydl.download.side_effect = RuntimeError("Sign in to confirm you're not a bot")
+            self.assertFalse(youtube_client.download_audio("https://www.youtube.com/watch?v=abc", Path(tmp) / "b.m4a"))
+            self.assertEqual(youtube_client.last_download_error(), "bot_check")
+            self.assertEqual(fake_ydl.download.call_count, 1)
+            sleep_mock.assert_not_called()
+
+            # search_track must abort immediately on 429/bot check without calling fallback ytsearch queries.
+            with mock.patch.object(youtube_client, "_search_music", side_effect=RuntimeError("Sign in to confirm you're not a bot")):
+                with self.assertRaises(youtube_client.SearchError):
+                    youtube_client.search_track("Coldplay", "Yellow", expected_duration_s=267)
+            fake_ydl.extract_info.assert_not_called()
+
+        # Verify download_track maps classified errors to user-friendly messages.
+        with tempfile.TemporaryDirectory() as tmp:
+            album_dir = Path(tmp)
+            album = service.AlbumInfo(1, "Coldplay", "Parachutes", "", 1, "2000")
+            track = service.TrackInfo("Yellow", "Coldplay", "Parachutes", 1, 267000, "2000", "Rock", 1)
+            layout = service.AlbumLayout(album, [track], album_dir, album_dir / "cover.jpg", 1)
+            stages = []
+            with mock.patch.object(service, "search_track", side_effect=youtube_client.SearchError("HTTP Error 429: Too Many Requests")), \
+                    mock.patch.object(service, "classify_youtube_error", youtube_client.classify_youtube_error):
+                outcome = service.download_track(layout, track, lambda s, d=None: stages.append((s, d)))
+            self.assertEqual(outcome, "failed")
+            self.assertEqual(stages[-1], ("failed", service.DOWNLOAD_RATE_LIMITED))
+
+            stages.clear()
+            with mock.patch.object(service, "search_track", return_value=youtube_client.SearchMatch("https://youtu.be/x", 90.0, True, 0)), \
+                    mock.patch.object(service, "download_audio", return_value=False), \
+                    mock.patch.object(service, "last_download_error", return_value="bot_check"):
+                outcome = service.download_track(layout, track, lambda s, d=None: stages.append((s, d)))
+            self.assertEqual(outcome, "failed")
+            self.assertEqual(stages[-1], ("failed", service.DOWNLOAD_BOT_CHECK))
+
+            self.assertEqual(youtube_client.classify_youtube_error("Could not copy Chrome cookie database."), "cookie_lock")
+
+    def test_cookies_settings_and_import_validation(self):
+        import os
+        from musyric import config, service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            music_dir = Path(tmp) / "music"
+            data_dir.mkdir()
+            music_dir.mkdir()
+            with config.user_folders(data_dir, music_dir), \
+                    mock.patch.dict(os.environ, {"MUSYRIC_COOKIES": "", "MUSYRIC_COOKIES_BROWSER": ""}, clear=False):
+                # Default off and no file.
+                s = service.settings_dict()
+                self.assertEqual(s["cookies_browser"], "")
+                self.assertFalse(s["has_cookies_file"])
+                self.assertEqual(s["cookies_file_source"], "none")
+
+                # Save and reload browser preference.
+                config.save_settings(cookies_browser="firefox")
+                self.assertEqual(config.get_cookies_browser(), "firefox")
+                with self.assertRaises(ValueError):
+                    config.save_settings(cookies_browser="safari")
+
+                # Reject invalid cookie imports.
+                bad_ext = Path(tmp) / "cookies.json"
+                bad_ext.write_text("{}", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    config.import_cookies_file(str(bad_ext))
+
+                empty_txt = Path(tmp) / "empty.txt"
+                empty_txt.write_text("", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    config.import_cookies_file(str(empty_txt))
+
+                random_txt = Path(tmp) / "notes.txt"
+                random_txt.write_text("just some plain text", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    config.import_cookies_file(str(random_txt))
+
+                big_txt = Path(tmp) / "big.txt"
+                big_txt.write_text("# Netscape HTTP Cookie File\n" + ("a" * (config.MAX_COOKIES_BYTES + 10)), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    config.import_cookies_file(str(big_txt))
+
+                # Valid Netscape cookies.txt imports atomically and does not leak raw content/path in settings_dict.
+                good_txt = Path(tmp) / "yt-cookies.txt"
+                good_txt.write_text(
+                    "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tabc\n",
+                    encoding="utf-8",
+                )
+                saved = config.import_cookies_file(str(good_txt))
+                self.assertEqual(saved, data_dir / "cookies.txt")
+                self.assertTrue(saved.is_file())
+                s2 = service.settings_dict()
+                self.assertTrue(s2["has_cookies_file"])
+                self.assertEqual(s2["cookies_file_source"], "file")
+                self.assertNotIn("cookies_path", s2)
+
+                # Clear removes file cleanly.
+                self.assertTrue(config.remove_cookies_file())
+                self.assertFalse(config.remove_cookies_file())
+                self.assertFalse(service.settings_dict()["has_cookies_file"])
+
 
 if __name__ == "__main__":
     unittest.main()

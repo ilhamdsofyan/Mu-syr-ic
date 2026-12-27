@@ -88,12 +88,44 @@ export function SettingsView({ settings, downloadsActive, onReplayTour, offline 
   const notify = useToast();
   const updates = useUpdates();
 
-  async function save(change: { music_dir?: string; quality?: string }, okText: string) {
+  async function save(change: { music_dir?: string; quality?: string; cookies_browser?: string }, okText: string) {
     setBusy(true);
     setError(null);
     try {
       await request("set_settings", change, isSettings);
       notify({ message: okText, tone: "success", key: "settings" });
+    } catch (err) {
+      setError(engine(errorText(err)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function importCookies() {
+    const picked = await open({
+      multiple: false,
+      title: t("set.ytImportTitle"),
+      filters: [{ name: "Cookies (.txt)", extensions: ["txt"] }],
+    });
+    if (typeof picked !== "string") return;
+    setBusy(true);
+    setError(null);
+    try {
+      await request("import_cookies", { path: picked }, isSettings);
+      notify({ message: t("set.ytImportSaved"), tone: "success", key: "cookies" });
+    } catch (err) {
+      setError(engine(errorText(err)));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearCookies() {
+    setBusy(true);
+    setError(null);
+    try {
+      await request("clear_cookies", {}, isSettings);
+      notify({ message: t("set.ytCleared"), tone: "info", key: "cookies" });
     } catch (err) {
       setError(engine(errorText(err)));
     } finally {
@@ -262,6 +294,49 @@ export function SettingsView({ settings, downloadsActive, onReplayTour, offline 
                 })}
                 onChange={(q) => void save({ quality: q }, t("set.qualitySaved", { q }))} />
               <p className="muted">{t("set.qualityHelp")}</p>
+            </section>
+
+            <section className="settings__group" aria-labelledby="set-yt-session">
+              <h3 id="set-yt-session" className="visually-hidden">{t("set.ytSession")}</h3>
+              <SegmentedControl
+                label={t("set.ytSession")}
+                value={settings.cookies_browser ?? ""}
+                disabled={busy}
+                options={(settings.cookies_browsers ?? ["", "firefox", "chrome", "edge"]).map((b) => ({
+                  value: b,
+                  label: b === "" ? t("set.ytBrowserOff") : b.charAt(0).toUpperCase() + b.slice(1),
+                }))}
+                onChange={(b) => void save(
+                  { cookies_browser: b },
+                  b === "" ? t("set.ytBrowserCleared") : t("set.ytBrowserSaved", { browser: b.charAt(0).toUpperCase() + b.slice(1) }),
+                )}
+              />
+              {settings.has_cookies_file ? (
+                <p className="muted" role="status">
+                  {t(settings.cookies_file_source === "env" ? "set.ytFileEnv" : "set.ytFileActive")}
+                </p>
+              ) : (settings.cookies_browser ?? "") === "firefox" ? (
+                <p className="muted">{t("set.ytHelpFirefox")}</p>
+              ) : (settings.cookies_browser ?? "") === "chrome" || (settings.cookies_browser ?? "") === "edge" ? (
+                <p className="muted">{t("set.ytHelpChromium")}</p>
+              ) : (
+                <p className="muted">{t("set.ytHelpOff")}</p>
+              )}
+              <div className="settings__row">
+                <Button onClick={() => void importCookies()} disabled={busy}>{t("set.ytImport")}</Button>
+                {(settings.has_cookies_file && settings.cookies_file_source !== "env") || (settings.cookies_browser ?? "") !== "" ? (
+                  <Button variant="ghost" onClick={() => void clearCookies()} disabled={busy}>{t("set.ytClear")}</Button>
+                ) : null}
+              </div>
+              <details className="settings__details">
+                <summary>{t("set.ytGuideSummary")}</summary>
+                <ol className="settings__guide-list muted">
+                  <li>{t("set.ytGuide1")}</li>
+                  <li>{t("set.ytGuide2")}</li>
+                  <li>{t("set.ytGuide3")}</li>
+                </ol>
+                <p className="muted settings__guide-safety">{t("set.ytGuideSafety")}</p>
+              </details>
             </section>
           </>
         )}

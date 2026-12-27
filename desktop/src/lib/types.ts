@@ -44,6 +44,7 @@ export type Track = {
 export type HistoryEntry = {
   collection_id: number;
   artist: string;
+  artist_key?: string;
   album: string;
   track_count: number | null;
   year: string | null;
@@ -112,7 +113,50 @@ export type QueueJob = {
   state: JobState;
 };
 
-export type Settings = { music_dir: string; quality: string; qualities: string[] };
+export type Settings = {
+  music_dir: string;
+  artist_images_dir?: string;
+  quality: string;
+  qualities: string[];
+  cookies_browser?: string;
+  cookies_browsers?: string[];
+  has_cookies_file?: boolean;
+  cookies_file_source?: string;
+};
+
+export type ArtistImageStatus = "pending" | "matched" | "not_found" | "error" | "manual";
+
+export type LibraryArtist = {
+  artist_key: string;
+  display_name: string;
+  image_path: string | null;
+  image_status: ArtistImageStatus;
+  image_source: string | null;
+  external_id: string | null;
+  image_sha256: string | null;
+  fetched_at: string | null;
+  updated_at: string | null;
+  album_count: number;
+  song_count: number;
+  fallback_cover: string | null;
+};
+
+export type ArtistSyncEvent = {
+  state: "running" | "done" | "offline" | "cancelled";
+  processed: number;
+  total: number;
+  matched: number;
+  not_found: number;
+  failed: number;
+  current: string | null;
+  offline: boolean;
+};
+
+export type ArtistSyncStart = {
+  started: boolean;
+  already_running: boolean;
+  total: number;
+};
 
 export type LibraryTrack = {
   disc: number;
@@ -135,13 +179,14 @@ export type DeleteResult = {
 export type LibrarySong = LibraryTrack & {
   collection_id: number;
   artist: string;
+  artist_key?: string;
   album: string;
   year: string | null;
   duration: number | null;
   size_bytes?: number;
 };
 
-export type LibrarySnapshot = { albums: HistoryEntry[]; songs: LibrarySong[] };
+export type LibrarySnapshot = { albums: HistoryEntry[]; songs: LibrarySong[]; artists?: LibraryArtist[] };
 
 export type Lyrics = { synced: string | null; plain: string | null };
 
@@ -204,7 +249,9 @@ export const isTrack = (v: unknown): v is Track =>
   isBool(v.downloaded) && Array.isArray(v.also_in) && v.also_in.every(isStr);
 
 export const isHistoryEntry = (v: unknown): v is HistoryEntry =>
-  isObject(v) && isInt(v.collection_id) && isStr(v.artist) && isStr(v.album) &&
+  isObject(v) && isInt(v.collection_id) && isStr(v.artist) &&
+  (v.artist_key === undefined || isStr(v.artist_key)) &&
+  isStr(v.album) &&
   isNullable(isInt)(v.track_count) && isNullable(isStr)(v.year) && isNullable(isStr)(v.folder_path) &&
   isInt(v.downloaded_tracks);
 
@@ -252,7 +299,35 @@ export const isQueueJob = (v: unknown): v is QueueJob =>
   isInt(v.total) && isInt(v.finished) && JOB_STATES.some((s) => s === v.state);
 
 export const isSettings = (v: unknown): v is Settings =>
-  isObject(v) && isStr(v.music_dir) && isStr(v.quality) && Array.isArray(v.qualities) && v.qualities.every(isStr);
+  isObject(v) && isStr(v.music_dir) &&
+  (v.artist_images_dir === undefined || isStr(v.artist_images_dir)) &&
+  isStr(v.quality) && Array.isArray(v.qualities) && v.qualities.every(isStr) &&
+  (v.cookies_browser === undefined || isStr(v.cookies_browser)) &&
+  (v.cookies_browsers === undefined || (Array.isArray(v.cookies_browsers) && v.cookies_browsers.every(isStr))) &&
+  (v.has_cookies_file === undefined || isBool(v.has_cookies_file)) &&
+  (v.cookies_file_source === undefined || isStr(v.cookies_file_source));
+
+const ARTIST_STATUSES: readonly ArtistImageStatus[] = ["pending", "matched", "not_found", "error", "manual"];
+const ARTIST_SYNC_STATES = ["running", "done", "offline", "cancelled"] as const;
+
+export const isArtistImageStatus = (v: unknown): v is ArtistImageStatus =>
+  isStr(v) && ARTIST_STATUSES.some((s) => s === v);
+
+export const isLibraryArtist = (v: unknown): v is LibraryArtist =>
+  isObject(v) && isStr(v.artist_key) && isStr(v.display_name) &&
+  isNullable(isStr)(v.image_path) && isArtistImageStatus(v.image_status) &&
+  isNullable(isStr)(v.image_source) && isNullable(isStr)(v.external_id) &&
+  isNullable(isStr)(v.image_sha256) && isNullable(isStr)(v.fetched_at) &&
+  isNullable(isStr)(v.updated_at) && isInt(v.album_count) && isInt(v.song_count) &&
+  isNullable(isStr)(v.fallback_cover);
+
+export const isArtistSyncEvent = (v: unknown): v is ArtistSyncEvent =>
+  isObject(v) && isStr(v.state) && ARTIST_SYNC_STATES.some((s) => s === v.state) &&
+  isInt(v.processed) && isInt(v.total) && isInt(v.matched) && isInt(v.not_found) &&
+  isInt(v.failed) && isNullable(isStr)(v.current) && isBool(v.offline);
+
+export const isArtistSyncStart = (v: unknown): v is ArtistSyncStart =>
+  isObject(v) && isBool(v.started) && isBool(v.already_running) && isInt(v.total);
 
 export const isLibraryTrack = (v: unknown): v is LibraryTrack =>
   isObject(v) && isInt(v.disc) && isInt(v.track) && isStr(v.title) && isStr(v.path) &&
@@ -265,12 +340,15 @@ export const isDeleteResult = (v: unknown): v is DeleteResult =>
   isBool(v.deleted_album) && typeof v.freed_bytes === "number";
 
 export const isLibrarySong = (v: unknown): v is LibrarySong =>
-  isObject(v) && isInt(v.collection_id) && isStr(v.artist) && isStr(v.album) &&
+  isObject(v) && isInt(v.collection_id) && isStr(v.artist) &&
+  (v.artist_key === undefined || isStr(v.artist_key)) &&
+  isStr(v.album) &&
   isNullable(isStr)(v.year) && (v.duration === null || typeof v.duration === "number") &&
   (v.size_bytes === undefined || isNum(v.size_bytes)) && isLibraryTrack(v);
 
 export const isLibrarySnapshot = (v: unknown): v is LibrarySnapshot =>
-  isObject(v) && listOf(isHistoryEntry)(v.albums) && listOf(isLibrarySong)(v.songs);
+  isObject(v) && listOf(isHistoryEntry)(v.albums) && listOf(isLibrarySong)(v.songs) &&
+  (v.artists === undefined || listOf(isLibraryArtist)(v.artists));
 
 export const isLyrics = (v: unknown): v is Lyrics =>
   isObject(v) && isNullable(isStr)(v.synced) && isNullable(isStr)(v.plain);

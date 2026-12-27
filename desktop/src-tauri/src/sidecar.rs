@@ -164,13 +164,14 @@ fn allow_music_dir_for_playback(app: &AppHandle, line: &str) {
     if message.get("event").and_then(|v| v.as_str()) != Some("settings") {
         return;
     }
-    let Some(dir) = message.pointer("/data/music_dir").and_then(|v| v.as_str()) else {
-        return;
-    };
-    let path = std::path::Path::new(dir);
-    if path.is_absolute() && path.is_dir() {
-        if let Err(err) = app.asset_protocol_scope().allow_directory(path, true) {
-            eprintln!("could not allow the music folder for playback: {err}");
+    for pointer in ["/data/music_dir", "/data/artist_images_dir"] {
+        if let Some(dir) = message.pointer(pointer).and_then(|v| v.as_str()) {
+            let path = std::path::Path::new(dir);
+            if path.is_absolute() && path.is_dir() {
+                if let Err(err) = app.asset_protocol_scope().allow_directory(path, true) {
+                    eprintln!("could not allow {pointer} for playback: {err}");
+                }
+            }
         }
     }
 }
